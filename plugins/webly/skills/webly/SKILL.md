@@ -675,7 +675,8 @@ With an API key (no person signed in), `add_integration_mcp_server` isn't
 available: ask your person to add the server on the dashboard's Integrations page.
 
 Triggers (Hobby 3 triggers and 75 events a month, Pro 10 and 300; Free has
-none): to act when something happens in an app (a new email, an issue opened),
+none): invite-only for now, with cloud agents (`404 invite_only` and no trigger
+tools mean the workspace isn't invited; see below). to act when something happens in an app (a new email, an issue opened),
 ask your person first, then `list_integration_trigger_types { toolkit }` and
 `create_integration_trigger { connectionId, slug, config }`. Every event
 counts, and once the month's events are used up every trigger pauses until the
