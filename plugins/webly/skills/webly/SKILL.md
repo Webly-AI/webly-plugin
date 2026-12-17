@@ -746,6 +746,10 @@ integration_connection_limit` (a third app) or `integration_limit` (runs used
 up), tell your person and give them `details.upgradeUrl`. Never disconnect one
 of their apps to make room unless they ask.
 
+Webly checks the server address again before syncing or running a custom MCP
+tool. If you get `400 mcp_url_private`, ask the server owner to restore public
+DNS resolution before retrying.
+
 Their own MCP servers (Hobby and Pro): when your person asks to add one and gives you its
 URL, `add_integration_mcp_server { name, url, auth? }`. The URL is the final
 HTTPS MCP endpoint, with no key or token in it. `auth` is `{ type: "none" }`,
