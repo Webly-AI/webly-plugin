@@ -1,6 +1,6 @@
 {
   "name": "webly",
-  "version": "0.15.37",
+  "version": "0.15.38",
   "description": "Publish a website, or share files and folders, at a live URL in seconds with no account. The person can claim it, edit it over MCP, and publish drafts they approve. Supports custom domains and version history.",
   "author": {
     "name": "Webly",
