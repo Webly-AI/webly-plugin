@@ -880,9 +880,15 @@ Needs a signed-in account (MCP) on Hobby (5 domains) or Pro (25). On Free,
    records Webly added too, and if yes give them `dnsCleanup.url`.
    Otherwise (name.com, Squarespace, Google and most other providers), or as
    the fallback, give **every** required `dns.records` entry **exactly as
-   returned**, as a Type / Name / Value table: the CNAME **and** the
-   `_acme-challenge` TXT records. The TXT issues the HTTPS (SSL) certificate
-   and is always needed; without it HTTPS can take hours. If it isn't in
+   returned**, as a Type / Name / Value table: the CNAME, the
+   `_acme-challenge` TXT records, and (for a new domain) the
+   `_webly-challenge` TXT. The certificate TXT issues HTTPS and is always
+   needed; without it HTTPS can take hours. The `_webly-challenge` TXT proves
+   the domain is theirs: Webly never serves the domain until it sees it, and
+   Domain Connect doesn't add it, so give it even after that link. If
+   add_domain is `409 ownership_required`, another workspace holds an
+   unproven claim: give the owner `details.record`, then add it again once
+   it's in DNS. If it isn't in
    `dns.records` yet, call `verify_domain` a few seconds later and give it then.
    For a www domain, also give the `apexForward` forwarding rule (URL
    forwarding at their registrar makes the bare domain work too, usually over
