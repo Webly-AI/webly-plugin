@@ -13,7 +13,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.15.28';
+export const VERSION = '0.15.31';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -82,6 +82,13 @@ const USAGE = `Usage: webly.mjs <command>
   api <METHOD> <path> [--workspace W] [--data JSON|@file]
                               Call /v1<path> as the signed-in person and print the JSON (the token never leaves this helper).
                               --workspace names the workspace (slug) for workspace-wide calls; GET /workspaces lists them
+  secret put NAME [--site ws_…] [--scope live|preview|both]
+                              Signed in (webly login): set a secret the site's server code reads as env.NAME, with the
+                              value read from stdin so it never appears in a command, a tool call or your context:
+                              \`<command that prints it> | webly secret put NAME\`. The site is the folder's linked one
+                              unless --site names it. scope: live (published), preview (draft and branches), both (default)
+  secret list [--site ws_…]   Names, scopes and update times (values are never shown)
+  secret rm NAME [--site ws_…] [--scope live|preview|both]
   logout                      Revoke the sign-in and delete ~/.webly/login.json
   forget                      Delete the saved token only after the API confirms it is spent
   init                        Create the token without deploying
@@ -206,20 +213,32 @@ export async function siteName(target, isFile) {
 }
 
 /** The files a site is published from, sorted: a single file, or a folder without hidden entries and node_modules. */
+/**
+ * An Astro build with the @astrojs/cloudflare adapter (dist/client and dist/server/entry.mjs): client/ is the site's
+ * files, and server/ is its server code, which Webly keeps under /_webly/server/ (docs/server-code.md).
+ */
+export async function astroServerBuild(dir) {
+  const isDir = async (p) => (await stat(p).catch(() => null))?.isDirectory() ?? false;
+  return await isDir(join(dir, 'client')) && !!(await stat(join(dir, 'server', 'entry.mjs')).catch(() => null));
+}
+
 async function siteFiles(target, info) {
   const found = [];
   if (info.isFile()) {
     found.push({ path: extname(target) === '.html' ? '/index.html' : `/${basename(target)}`, abs: target });
   } else {
-    const walk = async (dir) => {
+    const walk = async (dir, root, prefix) => {
       for (const entry of await readdir(dir, { withFileTypes: true })) {
         if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
         const abs = join(dir, entry.name);
-        if (entry.isDirectory()) await walk(abs);
-        else if (entry.isFile()) found.push({ path: '/' + relative(target, abs).split(sep).join('/'), abs });
+        if (entry.isDirectory()) await walk(abs, root, prefix);
+        else if (entry.isFile()) found.push({ path: prefix + relative(root, abs).split(sep).join('/'), abs });
       }
     };
-    await walk(target);
+    if (await astroServerBuild(target)) {
+      await walk(join(target, 'client'), join(target, 'client'), '/');
+      await walk(join(target, 'server'), join(target, 'server'), '/_webly/server/');
+    } else await walk(target, target, '/');
   }
   if (!found.length) throw new Error(`No files to publish in ${target}`);
   return found.sort((a, b) => a.path.localeCompare(b.path));
@@ -746,11 +765,15 @@ async function main() {
   const url = new URL(base);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) throw new Error('Use HTTPS (HTTP is allowed only for localhost)');
   const argv = process.argv.slice(2);
-  const nameAt = argv.indexOf('--name');
-  const nameFlag = nameAt === -1 ? undefined : argv.splice(nameAt, 2)[1];
-  const folderAt = argv.indexOf('--folder');
-  const folderFlag = folderAt === -1 ? undefined : argv.splice(folderAt, 2)[1];
-  const option = (flag) => { const at = argv.indexOf(flag); return at === -1 ? undefined : argv.splice(at, 2)[1]; };
+  const option = (flag) => {
+    const at = argv.indexOf(flag);
+    if (at === -1) return undefined;
+    const value = argv[at + 1];
+    if (!value || value.startsWith('--')) throw new Error(`Missing value for ${flag}`);
+    argv.splice(at, 2);
+    return value;
+  };
+  const nameFlag = option('--name'), folderFlag = option('--folder');
   const toggle = (flag) => { const at = argv.indexOf(flag); if (at !== -1) argv.splice(at, 1); return at !== -1; };
   const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force');
   const [command, argument, extra] = argv;
@@ -803,6 +826,31 @@ async function main() {
     const body = data === undefined ? undefined : data.startsWith('@') ? await readFile(data.slice(1), 'utf8') : data;
     if (body !== undefined) try { JSON.parse(body); } catch { throw new Error('--data must be JSON (or @file with JSON in it)'); }
     const result = await rest(base, method, extra, { workspace, body });
+    if (!result.ok) process.exitCode = 1;
+    return print(result.ok ? result.body : { status: result.status, ...result.body });
+  }
+
+  if (command === 'secret') {
+    const sub = argument, name = extra, scope = option('--scope'), siteFlag = option('--site');
+    const usage = 'Usage: webly.mjs secret put NAME | list | rm NAME  [--site ws_…] [--scope live|preview|both]  (put reads the value from stdin)';
+    if (!['put', 'list', 'rm'].includes(sub) || (sub !== 'list' && !name)) throw new Error(usage);
+    if (scope !== undefined && !['live', 'preview', 'both'].includes(scope)) throw new Error(usage);
+    const linked = (await readProject(await projectRoot('.')).catch(() => ({ sites: {} }))).sites[toFlag ?? 'default']?.websiteId;
+    const site = siteFlag ?? linked;
+    if (!/^ws_[\w-]+$/.test(site ?? '')) throw new Error('Which site? Pass --site ws_… (list_websites has the id), or run this in a folder linked with `webly link`.');
+    const path = `/websites/${site}/secrets${sub === 'list' ? '' : `/${encodeURIComponent(name)}`}`;
+    let result;
+    if (sub === 'put') {
+      if (process.stdin.isTTY) throw new Error('Pipe the value in, so it never appears in a command or your context: `<command that prints it> | webly secret put NAME`.');
+      const chunks = [];
+      for await (const chunk of process.stdin) chunks.push(chunk);
+      // A pipe usually ends the value with a newline that isn't part of it.
+      const value = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+      if (!value) throw new Error('Nothing came in on stdin: the command before the pipe printed no value. Nothing was set.');
+      result = await rest(base, 'PUT', path, { body: JSON.stringify({ value, ...(scope && { scope }) }) });
+    } else {
+      result = await rest(base, sub === 'list' ? 'GET' : 'DELETE', path + (sub === 'rm' && scope ? `?scope=${scope}` : ''));
+    }
     if (!result.ok) process.exitCode = 1;
     return print(result.ok ? result.body : { status: result.status, ...result.body });
   }

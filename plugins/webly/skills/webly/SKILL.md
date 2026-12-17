@@ -619,6 +619,47 @@ and React state for what scripts did (or plain HTML and small scripts the
 other way). Leave the original untouched until your person is happy with the
 new one.
 
+### Server code: Astro SSR (invite-only)
+
+A static site in an invited workspace on Hobby or Pro can run server code: an
+Astro build with the `@astrojs/cloudflare` adapter, nothing else for now
+(`400 server_code_astro_only`). Without the invite you get `404 invite_only`:
+tell your person server code is invite-only, and build it static instead.
+
+- **Project:** `astro.config.mjs` with `adapter: cloudflare()`. Pages and
+  endpoints that run per request say `export const prerender = false`;
+  everything else is prerendered and served as files. Don't use Astro sessions
+  (no `SESSION` store is provided).
+- **Deploy:** `npm run build`, then `begin_deploy` and `webly deploy dist
+  --ticket <ticket>`: `dist/client` becomes the site's files and `dist/server`
+  its server code. Files win; other paths and every POST, PUT or DELETE go to
+  the server code. Preview at `urls.draft`, publish as usual.
+- **Secrets** (API keys, database URLs) are read at runtime, never at build:
+  `import { env } from "cloudflare:workers"; const url = await env.DATABASE_URL.get();`.
+  Never put one in `.env`, `astro.config` or a `PUBLIC_` variable: it would be
+  stored with the source, and a deploy carrying a known key shape is refused
+  (`400 server_code_key_in_bundle`, rotate that key). To set one, your person
+  signs this machine in once (`webly login`), then pipe the value so it never
+  passes through you: `<command that prints it> | webly secret put NAME --site <websiteId>`
+  (`--scope live|preview|both`, default both; `webly secret list`, `webly secret rm NAME`).
+  Only if your person pastes a value to you, `set_secret` over MCP; don't repeat it.
+- **Database:** Webly has none built in yet. Use your person's own over HTTP:
+  Neon with `@neondatabase/serverless` (`neon(url)`), or Supabase with
+  `@supabase/supabase-js` (service-role key as a live-only secret). TCP drivers
+  (`pg`, `postgres`, Prisma on `pg`) don't work. Point `preview` at a database
+  branch when there is one, so drafts never write live data.
+- **Who can call it (inbound):** the site's own pages only, by default. Webly
+  refuses every other website's browser calls to the server code (`403
+  origin_not_allowed`), cross-site form posts included, whatever the code
+  answers; links to pages still work. If your person has a separate frontend,
+  allow exactly that one: `set_allowed_origins` with `["https://app.example.com"]`
+  (https only; `http://localhost:4321` while developing; no wildcards). Never
+  add an origin your person didn't name, and don't set CORS headers in the code:
+  Webly replaces them. Calls from other servers (webhooks) carry no origin:
+  verify their signature or a secret header before acting.
+- **Limits:** 50 ms CPU and 50 subrequests per request. `fetch()` can't reach
+  Webly's hosts or private addresses (403 "Blocked by Webly").
+
 ### Duplicate or move a site
 
 Hobby and Pro, in both workspaces (`402 plan_required` otherwise: give the
@@ -629,7 +670,8 @@ building and goes live by itself: tell your person it is still working), gets it
 original. `move_website` moves a site into another workspace your person
 admins, at once: everything comes along, including its webly.site address and
 custom domains, except form email alerts: their recipients are cleared, so set
-them again there (`set_form_notifications`). Its vanity address changes to the
+them again there (`set_form_notifications`), and server-code secrets, which stay
+behind (`secretsDropped` names them). Its vanity address changes to the
 new workspace's and links to the old one stop working, so confirm first and
 share `urls.primary`. `list_move_destinations` lists the workspaces your person
 admins and whether the site fits (`reason`: `site_limit`, `storage_limit`,
