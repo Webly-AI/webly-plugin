@@ -13,7 +13,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.15.34';
+export const VERSION = '0.15.35';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -32,6 +32,8 @@ const SEEN_FILE = join(dirname(CREDENTIAL_FILE), 'version');
 const DEPLOYS_FILE = join(dirname(CREDENTIAL_FILE), 'deploys.json');
 // `webly login`: this machine's OAuth client and refresh token for one API, { api, clientId, refreshToken, accessToken, expiresAt }.
 const LOGIN_FILE = join(dirname(CREDENTIAL_FILE), 'login.json');
+// Projects whose build script the person allowed or refused here: { "/abs/project": { build: "<script>", allowed } }.
+const BUILDS_FILE = join(dirname(CREDENTIAL_FILE), 'builds.json');
 const PLUGIN_MARKETPLACE = 'Webly-AI/webly-plugin';
 // The only server answers that mean the saved secret can never be used again.
 const SPENT = new Set(['credential_consumed', 'credential_expired']);
@@ -43,7 +45,7 @@ const TOKEN = /^wa_[A-Za-z0-9_-]{43}$/;
 
 const USAGE = `Usage: webly.mjs <command>
   doctor [--brief]            Saved site, MCP setup and pending step on this machine (never creates anything)
-  deploy <dir|file|payload.json> [--name N] [--to E] [--anonymous]
+  deploy <dir|file|payload.json> [--name N] [--to E] [--anonymous] [--yes]
                               Publish the folder to the site it is linked to in .webly/project.json (entry E, default
                               "default"). Unlinked, it updates this machine's anonymous site or creates one, then links the
                               folder. Refuses, without publishing, when the linked site is in an account (begin_deploy over
@@ -51,8 +53,11 @@ const USAGE = `Usage: webly.mjs <command>
                               --anonymous publishes a throwaway site anyway, never over this machine's existing one;
                               replace --anonymous discards that). Edits made to the site elsewhere since this
                               machine's last deploy are replaced and reported as "replaced". A project with a package.json
-                              build script is built first and its output folder deployed.
-  deploy <dir|file> --ticket T [--message M [--body B]] [--branch NAME] [--to E] [--force]
+                              build script is built first and its output folder deployed: building runs the project's code
+                              as you, so the first time for each project (and when its build script changes) it asks
+                              first and remembers the answer; --yes builds without asking (CI, or an agent deploying the
+                              person's own project). Without a terminal to ask on and without --yes it refuses.
+  deploy <dir|file> --ticket T [--message M [--body B]] [--branch NAME] [--to E] [--force] [--yes]
                               Signed in: upload the folder to a static site with the ticket from the begin_deploy MCP tool
                               (5 minutes, one deploy). Makes a draft; publish_website after the person approves. --message
                               is the commit subject, what changed in one line ("Button reads Start here"); --body says what
@@ -175,10 +180,54 @@ const GENERIC_DIRS = new Set(['dist', 'build', 'out', 'public', 'site', 'www', '
 export const isGenericName = (name) => GENERIC_DIRS.has(name.toLowerCase()) || ['index', 'src', 'app', 'web', 'website', 'html', 'tmp', 'temp', 'untitled', 'new folder'].includes(name.toLowerCase());
 const BUILD_OUTPUTS = ['dist', 'build', 'out', '_site', 'public'];
 
-/** A project folder with a build script is built, and its output folder is what gets deployed. Otherwise the target itself. */
-export async function buildIfProject(target, runner = run) {
+/** y/N on the terminal; null when there's no terminal to ask on (an agent, CI). */
+async function askYesNo(question) {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) return null;
+  const { createInterface } = await import('node:readline/promises');
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try { return /^y(es)?$/i.test((await rl.question(`${question} [y/N] `)).trim()); } finally { rl.close(); }
+}
+
+/**
+ * Building runs the project's own code (its build script, and the install scripts of its dependencies) as this
+ * user, so a project someone else wrote could do anything this account can. Ask once per project, and again if
+ * its build script changes; remember the answer in BUILDS_FILE. `yes` (--yes) skips the question.
+ */
+export async function mayBuild(target, script, { yes = false, ask = askYesNo, file = BUILDS_FILE } = {}) {
+  if (yes) return true;
+  const key = resolve(target);
+  let saved;
+  try {
+    saved = JSON.parse(await readFile(file, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw new Error(`Cannot read build decisions at ${file}. Check permissions and JSON before retrying.`);
+    saved = {};
+  }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    throw new Error(`Invalid build decisions at ${file}. Expected a JSON object. The file was left unchanged.`);
+  }
+  if (saved[key]?.build === script) return saved[key].allowed === true;
+  const answer = await ask(`Webly: ${key} has a build script (${JSON.stringify(script)}). Deploying it runs that script and installs its dependencies, which runs the project's code as you. Only say yes if you trust this project. Build it now?`);
+  if (answer === null) throw new Error(`Not built: ${key} has a build script (${JSON.stringify(script)}), and building runs the project's code as you. There's no terminal here to ask on. If this is a project you trust (your own), run deploy again with --yes; otherwise build it yourself and deploy its output folder.`);
+  saved[key] = { build: script, allowed: answer };
+  await mkdir(dirname(file), { recursive: true });
+  const temp = file + '.' + randomUUID() + '.tmp';
+  try {
+    await writeFile(temp, `${JSON.stringify(saved, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    await rename(temp, file);
+  } finally {
+    await rm(temp, { force: true });
+  }
+  return answer;
+}
+
+/** A project folder with a build script is built (once the person allows it), and its output folder is what gets deployed. Otherwise the target itself. */
+export async function buildIfProject(target, runner = run, trust = {}) {
   const pkg = await readJson(join(target, 'package.json'));
   if (!pkg?.scripts?.build) return target;
+  if (!await mayBuild(target, pkg.scripts.build, trust)) {
+    throw new Error(`Not built: you chose not to run ${resolve(target)}'s build script here. Build it yourself and deploy its output folder, or run deploy again with --yes to build it.`);
+  }
   const pm = await stat(join(target, 'pnpm-lock.yaml')).then(() => 'pnpm', () => stat(join(target, 'yarn.lock')).then(() => 'yarn', () => 'npm'));
   // Output folders only count if this build wrote them; an old dist/ or a source template must not be deployed.
   const started = Date.now() - 2000; // slack for coarse filesystem timestamps
@@ -571,7 +620,7 @@ function run(cmd, args, cwd) {
  * Deploy a folder to a signed-in static site with a ticket from begin_deploy: the bytes go straight
  * to Webly from here, never through a tool call, and no API key is involved. The result is a draft.
  */
-async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, message, branch }) {
+async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, message, branch, yes }) {
   if (command !== 'deploy') throw new Error(`--ticket works with deploy, not ${command}.`);
   const { websiteId } = ticketClaims(ticket);
   if (entry && entry.websiteId !== websiteId) {
@@ -579,7 +628,7 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
       `Call begin_deploy with websiteId ${entry.websiteId}, or, if the person wants this folder on the other site, \`webly link ${websiteId}\` first.`);
   }
   const isDir = await stat(argument).then(i => i.isDirectory(), () => false);
-  const target = isDir ? await buildIfProject(argument) : argument;
+  const target = isDir ? await buildIfProject(argument, run, { yes }) : argument;
   // The base is only meaningful for deploys from this same project folder, or from a mirror clone's own history.
   // Each branch is its own line, so its last deploy is kept apart from main's.
   const onBranch = branch && branch !== 'main' ? branch : undefined;
@@ -786,7 +835,7 @@ async function main() {
   };
   const nameFlag = option('--name'), folderFlag = option('--folder');
   const toggle = (flag) => { const at = argv.indexOf(flag); if (at !== -1) argv.splice(at, 1); return at !== -1; };
-  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force');
+  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force'), yesFlag = toggle('--yes');
   const [command, argument, extra] = argv;
   const print = (value) => console.log(typeof value === 'string' ? value : JSON.stringify(value, null, 2));
   const readPending = async () => (await readFile(PENDING_FILE, 'utf8').catch(() => '')).trim() || null;
@@ -1019,7 +1068,7 @@ async function main() {
     if (branchFlag !== undefined && ticketFlag === undefined) throw new Error('--branch works with --ticket: branches are for sites in an account. Call begin_deploy with the branch, then deploy with --ticket and --branch.');
     if (ticketFlag !== undefined) {
       if (anonymousFlag) throw new Error('--ticket deploys to the signed-in site the ticket names; --anonymous makes a throwaway anonymous one. Pass one, not both.');
-      return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: ticketFlag, force: forceFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag }));
+      return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: ticketFlag, force: forceFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag }));
     }
     const setup = await mcpSetup();
     const connected = setup.claudeCode.configured || setup.codex.configured;
@@ -1065,7 +1114,7 @@ async function main() {
       ? { fromVersion: last.version, toVersion: site.headVersion, note: `"${site.name}" was changed somewhere else after this computer last deployed it (version ${last.version}, then ${site.headVersion}); this deploy replaced those changes. Tell the person: earlier versions are kept, so it can be rolled back.` }
       : undefined;
 
-    const target = await stat(argument).then(i => i.isDirectory(), () => false) ? await buildIfProject(argument) : argument;
+    const target = await stat(argument).then(i => i.isDirectory(), () => false) ? await buildIfProject(argument, run, { yes: yesFlag }) : argument;
     const body = await payloadFrom(target, nameFlag, root);
     let response;
     if (site) {

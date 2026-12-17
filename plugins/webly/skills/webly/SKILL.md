@@ -129,7 +129,11 @@ site**, step 2.
    waits for the build and prints the site JSON. A project folder whose
    `package.json` has a `build` script (Vite, Astro, CRA…) is built first and
    its output folder (`dist`, `build`, `out`…) deployed, so `webly deploy .`
-   works. The site is named after `package.json`'s `name` or the project
+   works. Building runs the project's code on this machine, so the helper asks
+   before a project's first build and refuses where it can't ask (your shell):
+   pass `--yes` when it's the person's own project (one they're making with
+   you), and ask them first for one somebody else wrote, such as a cloned
+   repository. The site is named after `package.json`'s `name` or the project
    folder; pass `--name "…"` to choose. If that would be a meaningless name
    like `dist`, the first deploy stops and asks for one: ask the person what
    the project is called, and say it's only the label on their dashboard and
@@ -427,7 +431,8 @@ as the person. The token stays in the helper; never ask for it or print it.
    bundles or images), call `begin_deploy` with the site's id and straight away
    run `webly deploy <folder> --ticket <ticket> --message "<subject>" --body
    "<what changed and why>"` (the ticket lasts 5 minutes and one deploy; never
-   echo it back to the person). Every write (deploy, `put_source_file`,
+   echo it back to the person; a project folder with a build script needs
+   `--yes` too, as above). Every write (deploy, `put_source_file`,
    `str_replace`, deletes) takes a message, written like a git commit message:
    a subject line of what changed, about 50 characters, imperative ("Show
    yearly plans first on Pricing"), then a blank line and a body in plain words
