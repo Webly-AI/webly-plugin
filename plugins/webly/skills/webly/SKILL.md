@@ -716,8 +716,9 @@ building and goes live by itself: tell your person it is still working), gets it
 original. `move_website` moves a site into another workspace your person
 admins, at once: everything comes along, including its webly.site address and
 custom domains, except form email alerts: their recipients are cleared, so set
-them again there (`set_form_notifications`), and server-code secrets, which stay
-behind (`secretsDropped` names them). Its vanity address changes to the
+them again there (`set_form_notifications`), server-code secrets (listed in `secretsDropped`), and the people it was shared with,
+its pending site invitations and its analytics share link, which are dropped
+(`analytics.dashboardUrl` gets a new link). Its vanity address changes to the
 new workspace's and links to the old one stop working, so confirm first and
 share `urls.primary`. `list_move_destinations` lists the workspaces your person
 admins and whether the site fits (`reason`: `site_limit`, `storage_limit`,
