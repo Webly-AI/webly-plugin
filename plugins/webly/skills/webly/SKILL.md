@@ -643,11 +643,40 @@ tell your person server code is invite-only, and build it static instead.
   passes through you: `<command that prints it> | webly secret put NAME --site <websiteId>`
   (`--scope live|preview|both`, default both; `webly secret list`, `webly secret rm NAME`).
   Only if your person pastes a value to you, `set_secret` over MCP; don't repeat it.
-- **Database:** Webly has none built in yet. Use your person's own over HTTP:
-  Neon with `@neondatabase/serverless` (`neon(url)`), or Supabase with
-  `@supabase/supabase-js` (service-role key as a live-only secret). TCP drivers
-  (`pg`, `postgres`, Prisma on `pg`) don't work. Point `preview` at a database
-  branch when there is one, so drafts never write live data.
+- **Database:** every server-code site can have its own SQLite database (D1),
+  and that's the default. Put SQL migrations in the project's `migrations/`
+  folder (`0001_init.sql`, `0002_….sql`, wrangler's layout) and the code reads it
+  as `env.DB`: `import { env } from "cloudflare:workers"; const { results } =
+  await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(id).all();`.
+  `webly deploy dist` sends `migrations/` along. Live, the draft and each branch
+  get their own database; the draft and branches start as a copy of live, so
+  previews never write live data, and data never merges back. Migrations run on
+  deploy and on publish before the new code goes live; a failing one fails the
+  build. Keep them additive (old code still runs while they apply), and never
+  edit one already deployed: add a new file. Size: Hobby 250 MB, Pro 1 GB.
+  `get_site_database`, `list_database_rows`, `query_site_database` (ask before
+  writing to live), `reset_site_database` and `export_site_database` (admins;
+  give your person the link, don't open it in the chat) reach it from outside;
+  people use the site's Data tab. The first draft or branch copy and each reset
+  from Live pause Live queries during export, even for background copies.
+  Agree on timing with the owner first. For a reset without Live data, choose
+  `from: "empty"` to run migrations only. Direct exports pause the selected
+  database too. A big live database copies into a new draft
+  or branch in the background: that preview's server code answers
+  `503 database_copying` for a few minutes. Admins get alerts from 80% and
+  again above the cap. A measurement above the cap blocks publishing and
+  ordinary Live SQL writes, including DELETE. The check allows equality.
+  Concurrent writes can still exceed the limit. Upgrade or contact support.
+  After verifying a backup and reviewing triggers and cascades, an admin can
+  explicitly target Live and set `cleanupConfirmed: true` for a single
+  `DELETE FROM table WHERE primary_key = ?` with one parameter. Deleting a
+  row may leave allocated bytes unchanged. Check the new size before retrying.
+- **Their own database instead:** only when your person asks for one (Neon,
+  Supabase, an existing Postgres): skip `migrations/`, keep the URL or key in a
+  secret, and use an HTTP driver: Neon `@neondatabase/serverless` (`neon(url)`)
+  or Supabase `@supabase/supabase-js` (service-role key as a live-only secret).
+  TCP drivers (`pg`, `postgres`, Prisma on `pg`) don't work. Point `preview` at a
+  database branch when there is one.
 - **Who can call it (inbound):** the site's own pages only, by default. Webly
   refuses every other website's browser calls to the server code (`403
   origin_not_allowed`), cross-site form posts included, whatever the code
@@ -657,6 +686,18 @@ tell your person server code is invite-only, and build it static instead.
   add an origin your person didn't name, and don't set CORS headers in the code:
   Webly replaces them. Calls from other servers (webhooks) carry no origin:
   verify their signature or a secret header before acting.
+- **Cookies:** every site on webly.site shares that parent domain, so another
+  site can plant a cookie your code receives. Name the code's own cookies
+  `__Host-…` (`Secure; Path=/`, no `Domain`), which no other site can set, and
+  never trust a cookie the code didn't sign.
+- **Keep the database behind the backend:** the browser never gets `env.DB`, a
+  connection string or a key. Pages call the site's own `/api/...`, which checks
+  the input (types, lengths), uses `?` placeholders (never build SQL from
+  strings), and returns only the fields the page needs. Third-party APIs that
+  need a key are called from the server code too, and the browser calls only
+  the site's own `/api`. When the badge is off, also send a
+  `Content-Security-Policy` with `connect-src 'self'` plus the hosts the page
+  really calls.
 - **Limits:** 50 ms CPU and 50 subrequests per request. `fetch()` can't reach
   Webly's hosts or private addresses (403 "Blocked by Webly").
 

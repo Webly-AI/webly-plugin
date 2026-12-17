@@ -13,7 +13,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.15.31';
+export const VERSION = '0.15.33';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -222,7 +222,7 @@ export async function astroServerBuild(dir) {
   return await isDir(join(dir, 'client')) && !!(await stat(join(dir, 'server', 'entry.mjs')).catch(() => null));
 }
 
-async function siteFiles(target, info) {
+async function siteFiles(target, info, root) {
   const found = [];
   if (info.isFile()) {
     found.push({ path: extname(target) === '.html' ? '/index.html' : `/${basename(target)}`, abs: target });
@@ -238,6 +238,17 @@ async function siteFiles(target, info) {
     if (await astroServerBuild(target)) {
       await walk(join(target, 'client'), join(target, 'client'), '/');
       await walk(join(target, 'server'), join(target, 'server'), '/_webly/server/');
+      // The project's migrations/ (wrangler's layout, beside dist/) give the site its own D1 database, bound as env.DB.
+      // A standalone dist/ may have no package or git marker. Preserve its sibling convention.
+      const project = root ?? await projectRoot(target);
+      const migrations = join(project === await realpath(target) && basename(target) === 'dist' ? dirname(resolve(target)) : project, 'migrations');
+      const entries = await readdir(migrations, { withFileTypes: true }).catch((error) => {
+        if (error.code === 'ENOENT') return [];
+        throw new Error(`Cannot read migrations in ${migrations}: ${error.message}`, { cause: error });
+      });
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.endsWith('.sql')) found.push({ path: `/_webly/server/migrations/${entry.name}`, abs: join(migrations, entry.name) });
+      }
     } else await walk(target, target, '/');
   }
   if (!found.length) throw new Error(`No files to publish in ${target}`);
@@ -305,9 +316,9 @@ async function fingerprint(abs, size) {
  * files and MAX_TICKET_BYTES in all. Files over 1 MiB (images, video) aren't in it: they're
  * returned as `large` to go straight to storage (uploadLarge). Over a limit, nothing is sent.
  */
-export async function ticketForm(target, fields = {}) {
+export async function ticketForm(target, fields = {}, root) {
   const info = await stat(target);
-  const found = await siteFiles(target, info);
+  const found = await siteFiles(target, info, root);
   if (found.length > MAX_TICKET_FILES) throw new Error(`${found.length} files found; a deploy takes at most ${MAX_TICKET_FILES}. Nothing was sent.`);
   const form = new FormData();
   const large = [];
@@ -383,13 +394,13 @@ async function uploadLarge(base, ticket, large) {
 }
 
 /** A folder, a single file, or a ready-made payload.json becomes an anonymous site body. */
-export async function payloadFrom(target, name) {
+export async function payloadFrom(target, name, root) {
   const info = await stat(target);
   if (info.isFile() && extname(target) === '.json') {
     const payload = JSON.parse(await readFile(target, 'utf8'));
     return name === undefined ? payload : { ...payload, name };
   }
-  const found = await siteFiles(target, info);
+  const found = await siteFiles(target, info, root);
   if (found.length > MAX_FILES) throw new Error(`${found.length} files found; anonymous sites take at most ${MAX_FILES}. Publish a built output folder, or sign in for larger sites.`);
   let total = 0;
   const files = [];
@@ -583,7 +594,7 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
   if (mirrored && (known ?? 0) < headVersion) console.error(`Webly: this clone is at version ${known}, the site at ${headVersion}.${pull}`);
   // media.json sits at the clone's root even when the build output (dist/) is what gets deployed.
   const media = isDir ? await mirrorMedia(argument, target) : [];
-  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, message: message || undefined, branch: onBranch });
+  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, message: message || undefined, branch: onBranch }, root);
   let deployTicket = ticket;
   const uploaded = [...media];
   if (large.length) {
@@ -1055,7 +1066,7 @@ async function main() {
       : undefined;
 
     const target = await stat(argument).then(i => i.isDirectory(), () => false) ? await buildIfProject(argument) : argument;
-    const body = await payloadFrom(target, nameFlag);
+    const body = await payloadFrom(target, nameFlag, root);
     let response;
     if (site) {
       // One live site per token: publishing again updates it in place and keeps its URL.
