@@ -13,7 +13,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.15.38';
+export const VERSION = '0.15.40';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -57,7 +57,7 @@ const USAGE = `Usage: webly.mjs <command>
                               as you, so the first time for each project (and when its build script changes) it asks
                               first and remembers the answer; --yes builds without asking (CI, or an agent deploying the
                               person's own project). Without a terminal to ask on and without --yes it refuses.
-  deploy <dir|file> --ticket T [--message M [--body B]] [--branch NAME] [--to E] [--force] [--yes]
+  deploy <dir|file> --ticket T [--message M [--body B]] [--branch NAME] [--to E] [--force] [--allow-secrets P,P] [--yes]
                               Signed in: upload the folder to a static site with the ticket from the begin_deploy MCP tool
                               (5 minutes, one deploy). Makes a draft; publish_website after the person approves. --message
                               is the commit subject, what changed in one line ("Button reads Start here"); --body says what
@@ -67,6 +67,8 @@ const USAGE = `Usage: webly.mjs <command>
                               site since this folder's last deploy, or (with no earlier deploy from here) would remove files the folder
                               lacks (would_remove); --force does it anyway, only with the person's OK. In a clone of the
                               site's git mirror, files in .webly/media.json are kept and the base comes from git history.
+                              A file outside _webly/server/ holding a secret key (sk_live_, ghp_, a database URL with a
+                              password…) is refused (secret_in_frontend); --allow-secrets lists paths the person confirms are public.
                               --branch NAME deploys to that branch of the site (create_branch first; begin_deploy with
                               the same branch) instead of main: its preview is the branch's url, and merge_branch puts it on main
   link <websiteId> [--as E]   Link the project in this folder to a site (entry E, default "default") in .webly/project.json
@@ -92,7 +94,7 @@ const USAGE = `Usage: webly.mjs <command>
                               value read from stdin so it never appears in a command, a tool call or your context:
                               \`<command that prints it> | webly secret put NAME\`. The site is the folder's linked one
                               unless --site names it. scope: live (published), preview (draft and branches), both (default)
-  secret list [--site ws_…]   Names, scopes and update times (values are never shown)
+  secret list [--site ws_…]   Names, types, scopes and update times (a secret's value is never shown; a variable's is)
   secret rm NAME [--site ws_…] [--scope live|preview|both]
   logout                      Revoke the sign-in and delete ~/.webly/login.json
   forget                      Delete the saved token only after the API confirms it is spent
@@ -620,7 +622,7 @@ function run(cmd, args, cwd) {
  * Deploy a folder to a signed-in static site with a ticket from begin_deploy: the bytes go straight
  * to Webly from here, never through a tool call, and no API key is involved. The result is a draft.
  */
-async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, message, branch, yes }) {
+async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, allowSecrets, message, branch, yes }) {
   if (command !== 'deploy') throw new Error(`--ticket works with deploy, not ${command}.`);
   const { websiteId } = ticketClaims(ticket);
   if (entry && entry.websiteId !== websiteId) {
@@ -643,7 +645,7 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
   if (mirrored && (known ?? 0) < headVersion) console.error(`Webly: this clone is at version ${known}, the site at ${headVersion}.${pull}`);
   // media.json sits at the clone's root even when the build output (dist/) is what gets deployed.
   const media = isDir ? await mirrorMedia(argument, target) : [];
-  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, message: message || undefined, branch: onBranch }, root);
+  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, allowSecrets: allowSecrets || undefined, message: message || undefined, branch: onBranch }, root);
   let deployTicket = ticket;
   const uploaded = [...media];
   if (large.length) {
@@ -672,6 +674,12 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
     const listed = media.find((f) => f.path === d.file);
     if (d.reason === 'upload_missing' && listed) {
       throw new Error(`Not deployed: ${d.file} is listed in .webly/media.json, but the site doesn't store that file (removed since, or the clone is of another site). Put the file in the folder, or remove its entry from .webly/media.json.${pull}`);
+    }
+    if (d.reason === 'secret_in_frontend') {
+      const where = (d.findings ?? []).map((f) => `${f.path} line ${f.line}: ${f.label} (${f.preview})`).join('; ');
+      throw new Error(`Not deployed: files sent to visitors' browsers hold what looks like a secret key: ${where}. ` +
+        'Take it out of those files, store it with set_secret (or `webly secret put NAME`) and read it only in server code as env.NAME. If it was ever deployed or shared before, rotate it. ' +
+        'Only if the person confirms it is meant to be public, deploy again with a new ticket and --allow-secrets <path,path>.');
     }
     if (d.reason === 'ticket_branch_mismatch') throw new Error(`Not deployed: the ticket was issued for another branch than ${onBranch ? `"${onBranch}"` : 'main'}. Call begin_deploy with the same branch you pass to --branch (none for main) and deploy again.`);
     if (d.reason === 'branch_not_found') throw new Error(`Not deployed: the site has no open branch named "${onBranch}". list_branches shows them; create_branch makes one (then a new ticket from begin_deploy).`);
@@ -835,7 +843,7 @@ async function main() {
   };
   const nameFlag = option('--name'), folderFlag = option('--folder');
   const toggle = (flag) => { const at = argv.indexOf(flag); if (at !== -1) argv.splice(at, 1); return at !== -1; };
-  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force'), yesFlag = toggle('--yes');
+  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force'), yesFlag = toggle('--yes'), allowSecretsFlag = option('--allow-secrets');
   const [command, argument, extra] = argv;
   const print = (value) => console.log(typeof value === 'string' ? value : JSON.stringify(value, null, 2));
   const readPending = async () => (await readFile(PENDING_FILE, 'utf8').catch(() => '')).trim() || null;
@@ -1068,7 +1076,7 @@ async function main() {
     if (branchFlag !== undefined && ticketFlag === undefined) throw new Error('--branch works with --ticket: branches are for sites in an account. Call begin_deploy with the branch, then deploy with --ticket and --branch.');
     if (ticketFlag !== undefined) {
       if (anonymousFlag) throw new Error('--ticket deploys to the signed-in site the ticket names; --anonymous makes a throwaway anonymous one. Pass one, not both.');
-      return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: ticketFlag, force: forceFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag }));
+      return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: ticketFlag, force: forceFlag, allowSecrets: allowSecretsFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag }));
     }
     const setup = await mcpSetup();
     const connected = setup.claudeCode.configured || setup.codex.configured;

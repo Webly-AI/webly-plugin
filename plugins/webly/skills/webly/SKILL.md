@@ -654,6 +654,20 @@ tell your person server code is invite-only, and build it static instead.
   passes through you: `<command that prints it> | webly secret put NAME --site <websiteId>`
   (`--scope live|preview|both`, default both; `webly secret list`, `webly secret rm NAME`).
   Only if your person pastes a value to you, `set_secret` over MCP; don't repeat it.
+  A setting that isn't secret (a public API URL, a flag) can be a variable instead:
+  `set_secret` with `type: "variable"`, read as a plain string (`env.NAME`). A site
+  has at most 50 names, secrets and variables together (`400 secret_limit`).
+  A variable that looks like a credential is refused (`400 looks_secret`): make it
+  a secret, or `force: true` only if your person says it's public.
+- **Keys never go in the frontend.** Everything outside `/_webly/server/` reaches
+  visitors' browsers, so a write whose page or script holds a secret key (Stripe
+  `sk_`, GitHub, OpenAI, a database URL with a password…) is refused,
+  `422 secret_in_frontend` with the path and line. Only text files up to 2 MiB are
+  checked (larger ones come back in `secretWarnings` as `not_scanned`; images and
+  fonts aren't read), so no refusal doesn't mean no key. Store the key as a secret, read
+  it in server code and `fetch` that from the page; tell your person to rotate it if
+  it was deployed before. Publishable keys (`pk_`, `AIza`, Supabase anon) are fine.
+  `allowSecrets` / `--allow-secrets` only when your person confirms it's public.
 - **Database:** every server-code site can have its own SQLite database (D1),
   and that's the default. Put SQL migrations in the project's `migrations/`
   folder (`0001_init.sql`, `0002_….sql`, wrangler's layout) and the code reads it
