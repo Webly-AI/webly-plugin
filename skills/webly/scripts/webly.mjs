@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /** Webly agent helper: anonymous deploys, local state for new sessions, and MCP setup. Zero dependencies. */
-import { mkdir, readFile, writeFile, readdir, open, link, unlink, lstat, stat, rm, rename, realpath } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, readdir, open, link, unlink, lstat, stat, rm, rename, realpath } from 'node:fs/promises';
 import * as fs from 'node:fs';
 import { createReadStream, realpathSync } from 'node:fs';
 import { isUtf8 } from 'node:buffer';
 import { spawn, spawnSync } from 'node:child_process';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -13,7 +13,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.15.40';
+export const VERSION = '0.16.0';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -70,7 +70,14 @@ const USAGE = `Usage: webly.mjs <command>
                               A file outside _webly/server/ holding a secret key (sk_live_, ghp_, a database URL with a
                               password…) is refused (secret_in_frontend); --allow-secrets lists paths the person confirms are public.
                               --branch NAME deploys to that branch of the site (create_branch first; begin_deploy with
-                              the same branch) instead of main: its preview is the branch's url, and merge_branch puts it on main
+                              the same branch) instead of main: its preview is the branch's url, and merge_branch puts it on main.
+                              A build output from a project with a package.json also pushes the project's source (git's files,
+                              .gitignore honoured; never .env*, keys, node_modules or the build) as a commit to the site's git
+                              repository (needs git), so another machine or an MCP-only agent can change and rebuild it.
+                              --no-source leaves it out
+  pull [ws_…] [dir] [--branch NAME]
+                              Signed in (webly login): git clone a site's project source into dir (default ., empty), or
+                              git pull --ff-only inside an earlier clone, and link dir to the site. Needs git
   link <websiteId> [--as E]   Link the project in this folder to a site (entry E, default "default") in .webly/project.json
   replace <dir|file|payload.json> [--name N]  Swap the site for a new one with a new URL (first 24 hours only); relinks the folder
   upload <file|dir>... [--folder F] [--name N]   Share files without an account: one link per file plus a folder
@@ -271,6 +278,106 @@ export async function siteName(target, isFile) {
 export async function astroServerBuild(dir) {
   const isDir = async (p) => (await stat(p).catch(() => null))?.isDirectory() ?? false;
   return await isDir(join(dir, 'client')) && !!(await stat(join(dir, 'server', 'entry.mjs')).catch(() => null));
+}
+
+/** Where a built site's project source is kept (docs/server-code.md, "Project source"). Never served. */
+export const SOURCE_PREFIX = '/_webly/source/';
+// Never sent as source, even when git tracks them: env files, keys, and the folders builds and installs write.
+const SOURCE_SECRET = /(^|\/)(\.env[^/]*|\.dev\.vars[^/]*|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ecdsa|ed25519)(\.pub)?)$/i;
+const SOURCE_SKIP_DIRS = new Set(['node_modules', '.git', '.astro', '.next', '.nuxt', '.svelte-kit', '.vercel', '.netlify', '.wrangler', '.turbo', '.cache', '.output']);
+// Characters a Webly path can't hold (normalizeSourcePath on the server).
+const SOURCE_BAD_PATH = /[\x00-\x1f\x7f\\<>:"|?*#]/;
+
+/**
+ * The project source to keep beside a build: when `output` is a build folder inside a project with a package.json
+ * (root), its files, as git sees them (tracked plus untracked, .gitignore honoured) or, without git, every file but
+ * the skipped folders. The output folder, env files, keys and an .npmrc holding a token are never sent. Each entry
+ * is { path: /_webly/source/<rel>, abs }; `skipped` names files whose path Webly can't store.
+ */
+export async function projectSource(root, output) {
+  if (!root || !await stat(join(root, 'package.json')).catch(() => null)) return { files: [], skipped: [] };
+  const realRoot = await realpath(root);
+  const out = relative(realRoot, await realpath(output)).split(sep).join('/');
+  if (!out || out.startsWith('..')) return { files: [], skipped: [] }; // the project itself is the site, or the output is elsewhere
+  let rels;
+  const git = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: realRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (git.status === 0) rels = git.stdout.split('\0').filter(Boolean);
+  else {
+    rels = [];
+    const walk = async (dir) => {
+      for (const entry of await readdir(join(realRoot, dir), { withFileTypes: true })) {
+        const rel = dir ? `${dir}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) { if (!SOURCE_SKIP_DIRS.has(entry.name)) await walk(rel); } else if (entry.isFile()) rels.push(rel);
+      }
+    };
+    await walk('');
+  }
+  const files = [], skipped = [];
+  for (const rel of rels) {
+    if (rel === out || rel.startsWith(`${out}/`) || rel.split('/').some((s) => SOURCE_SKIP_DIRS.has(s)) || SOURCE_SECRET.test(rel)) continue;
+    const abs = join(realRoot, ...rel.split('/'));
+    if (!(await lstat(abs).catch(() => null))?.isFile()) continue; // deleted but still tracked, or a symlink
+    if (basename(rel) === '.npmrc' && /_auth|_password/i.test(await readFile(abs, 'utf8').catch(() => ''))) continue;
+    if (SOURCE_BAD_PATH.test(rel)) { skipped.push(rel); continue; }
+    files.push({ path: SOURCE_PREFIX + rel, abs });
+  }
+  return { files: files.sort((a, b) => a.path.localeCompare(b.path)), skipped };
+}
+
+/** git with a token sent as an HTTP header from the environment: never in argv, a URL or a printed command. */
+export function gitWithToken(token, args, opts = {}) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: `Authorization: Bearer ${token}`, ...opts.env };
+  const r = spawnSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts, env });
+  if (r.error) throw r.error;
+  return { status: r.status, stdout: r.stdout ?? '', stderr: (r.stderr ?? '').replaceAll(token, '***') };
+}
+
+const hasGit = () => spawnSync('git', ['--version'], { stdio: 'ignore' }).status === 0;
+
+/**
+ * Before a ticket deploy of a build: commit the project (projectSource's files) on top of the line's tip in the site's
+ * repo and push it through Webly's git proxy, with the Webly token the ticket gets from POST /public/v1/deploys/source.
+ * Uses a throwaway git dir, so the project's own git is never touched. Returns the commit to name in the deploy, or
+ * null (with a warning) when the source can't go: no git, a site without a repo, or not a project build.
+ */
+export async function pushSource(base, ticket, root, target, { message, branch } = {}) {
+  const src = await projectSource(root, target);
+  if (!src.files.length) return null;
+  if (!hasGit()) { console.error('Webly: git is not installed, so the project source was not saved with this deploy. Install git and deploy again to keep it.'); return null; }
+  const res = await fetch(`${base}/public/v1/deploys/source`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { ...UA, Authorization: `Bearer ${ticket}` } });
+  const access = await res.json().catch(() => ({}));
+  if (!res.ok) { console.error(`Webly: the project source was not saved with this deploy: ${access.message || `request failed (${res.status})`}.`); return null; }
+  if (src.skipped.length) console.error(`Webly: kept out of the project source (a path git or Webly can't store): ${src.skipped.slice(0, 5).join(', ')}${src.skipped.length > 5 ? ', …' : ''}`);
+  const gitDir = await mkdtemp(join(tmpdir(), 'webly-src-'));
+  try {
+    const realRoot = await realpath(root);
+    const g = (args, input) => gitWithToken(access.token, ['--git-dir', gitDir, '--work-tree', realRoot, ...args], { cwd: realRoot, input, env: { GIT_INDEX_FILE: join(gitDir, 'index') } });
+    const must = (r, what) => { if (r.status !== 0) throw new Error(`Not deployed: ${what} failed: ${r.stderr.trim().split('\n').slice(-2).join(' ')}`); return r.stdout.trim(); };
+    must(gitWithToken(access.token, ['init', '-q', '--bare', gitDir]), 'git init');
+    const ref = `refs/heads/${access.branch}`;
+    // The line's tip now (it may have moved since the ticket): fetched by ref, as servers needn't serve a commit by id.
+    let baseCommit = null;
+    if (access.baseCommit) {
+      must(g(['fetch', '-q', '--depth', '1', access.remote, `+${ref}:refs/webly/base`]), 'fetching the site\'s source');
+      baseCommit = must(g(['rev-parse', 'refs/webly/base']), 'reading the site\'s source');
+    }
+    const rels = src.files.map((f) => f.path.slice(SOURCE_PREFIX.length));
+    // Literal: [slug].astro is a file name, not a glob that also picks up s.astro (or a file left out on purpose).
+    must(g(['--literal-pathspecs', 'add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], rels.join('\0')), 'staging the project');
+    const tree = must(g(['write-tree']), 'git write-tree');
+    if (baseCommit && must(g(['rev-parse', `${baseCommit}^{tree}`]), 'reading the site\'s source') === tree) return baseCommit;
+    const set = (k) => spawnSync('git', ['config', k], { cwd: realRoot, encoding: 'utf8' }).stdout.trim();
+    const who = set('user.name') && set('user.email') ? {} : { GIT_AUTHOR_NAME: 'Webly deploy', GIT_AUTHOR_EMAIL: 'deploy@webly.invalid', GIT_COMMITTER_NAME: 'Webly deploy', GIT_COMMITTER_EMAIL: 'deploy@webly.invalid' };
+    const commit = must(gitWithToken(access.token, ['--git-dir', gitDir, 'commit-tree', tree, ...(baseCommit ? ['-p', baseCommit] : []), '-m', message || `Deploy from ${hostname()}`], { cwd: realRoot, env: who }), 'git commit');
+    const pushed = g(['push', '-q', access.remote, `${commit}:${ref}`]);
+    if (pushed.status !== 0) {
+      if (/non-fast-forward|fetch first|rejected/i.test(pushed.stderr)) throw new Error(`Not deployed: someone changed the site's source since this deploy started. Run \`webly pull\` (or git pull in a clone) to bring their changes in, rebuild, then deploy again with a new ticket.`);
+      must(pushed, 'pushing the project source');
+    }
+    return commit;
+  } finally {
+    await rm(gitDir, { recursive: true, force: true });
+  }
 }
 
 async function siteFiles(target, info, root) {
@@ -622,7 +729,7 @@ function run(cmd, args, cwd) {
  * Deploy a folder to a signed-in static site with a ticket from begin_deploy: the bytes go straight
  * to Webly from here, never through a tool call, and no API key is involved. The result is a draft.
  */
-async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, allowSecrets, message, branch, yes }) {
+async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, allowSecrets, message, branch, yes, source = true }) {
   if (command !== 'deploy') throw new Error(`--ticket works with deploy, not ${command}.`);
   const { websiteId } = ticketClaims(ticket);
   if (entry && entry.websiteId !== websiteId) {
@@ -645,7 +752,8 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
   if (mirrored && (known ?? 0) < headVersion) console.error(`Webly: this clone is at version ${known}, the site at ${headVersion}.${pull}`);
   // media.json sits at the clone's root even when the build output (dist/) is what gets deployed.
   const media = isDir ? await mirrorMedia(argument, target) : [];
-  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, allowSecrets: allowSecrets || undefined, message: message || undefined, branch: onBranch }, root);
+  const sourceCommit = source && isDir ? await pushSource(base, ticket, root, target, { message, branch: onBranch }) : null;
+  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, allowSecrets: allowSecrets || undefined, message: message || undefined, branch: onBranch, sourceCommit: sourceCommit ?? undefined }, root);
   let deployTicket = ticket;
   const uploaded = [...media];
   if (large.length) {
@@ -681,6 +789,7 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
         'Take it out of those files, store it with set_secret (or `webly secret put NAME`) and read it only in server code as env.NAME. If it was ever deployed or shared before, rotate it. ' +
         'Only if the person confirms it is meant to be public, deploy again with a new ticket and --allow-secrets <path,path>.');
     }
+    if (d.reason === 'source_commit_stale') throw new Error('Not deployed: someone pushed to the site\'s source while this deploy ran. Run `webly pull` to bring their changes in, rebuild, then deploy again with a new ticket.');
     if (d.reason === 'ticket_branch_mismatch') throw new Error(`Not deployed: the ticket was issued for another branch than ${onBranch ? `"${onBranch}"` : 'main'}. Call begin_deploy with the same branch you pass to --branch (none for main) and deploy again.`);
     if (d.reason === 'branch_not_found') throw new Error(`Not deployed: the site has no open branch named "${onBranch}". list_branches shows them; create_branch makes one (then a new ticket from begin_deploy).`);
     if (response.status === 401) throw new Error('Not deployed: the ticket is invalid or expired (they last 5 minutes and work once). Get a new one with begin_deploy and run this again straight away.');
@@ -843,7 +952,7 @@ async function main() {
   };
   const nameFlag = option('--name'), folderFlag = option('--folder');
   const toggle = (flag) => { const at = argv.indexOf(flag); if (at !== -1) argv.splice(at, 1); return at !== -1; };
-  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force'), yesFlag = toggle('--yes'), allowSecretsFlag = option('--allow-secrets');
+  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force'), yesFlag = toggle('--yes'), allowSecretsFlag = option('--allow-secrets'), noSourceFlag = toggle('--no-source');
   const [command, argument, extra] = argv;
   const print = (value) => console.log(typeof value === 'string' ? value : JSON.stringify(value, null, 2));
   const readPending = async () => (await readFile(PENDING_FILE, 'utf8').catch(() => '')).trim() || null;
@@ -921,6 +1030,31 @@ async function main() {
     }
     if (!result.ok) process.exitCode = 1;
     return print(result.ok ? result.body : { status: result.status, ...result.body });
+  }
+
+  if (command === 'pull') {
+    // A site's project source, from its git repository (through Webly's git proxy), so any machine can change and rebuild it.
+    const linked = (await readProject(await projectRoot('.')).catch(() => ({ sites: {} }))).sites[toFlag ?? 'default']?.websiteId;
+    const site = /^ws_[\w-]+$/.test(argument ?? '') ? argument : linked;
+    const dir = resolve(/^ws_[\w-]+$/.test(argument ?? '') ? extra ?? '.' : argument ?? '.');
+    if (!/^ws_[\w-]+$/.test(site ?? '')) throw new Error('Usage: webly.mjs pull [ws_…] [dir] [--branch NAME]  (the site id from list_websites, or run it in a linked folder)');
+    if (!hasGit()) throw new Error('webly pull needs git; install it and run this again.');
+    const access = await rest(base, 'GET', `/websites/${site}/git${branchFlag ? `?branch=${encodeURIComponent(branchFlag)}` : ''}`);
+    if (!access.ok) { process.exitCode = 1; return print({ status: access.status, ...access.body }); }
+    if (access.body.layout !== 'project') throw new Error(`${site} has no project source in its repository yet: it was deployed without one (an older helper, a plain folder, or --no-source). Deploy it once from the project with this helper.`);
+    const { token, remote, branch } = access.body;
+    const inClone = await stat(join(dir, '.git')).then(() => true, () => false);
+    const r = inClone
+      ? gitWithToken(token, ['pull', '--ff-only', '-q', remote, branch], { cwd: dir })
+      : (await readdir(dir).catch(() => [])).length
+        ? (() => { throw new Error(`Not pulled: ${dir} isn't empty and isn't a clone of the site. Pull into an empty folder.`); })()
+        : gitWithToken(token, ['clone', '-q', '--branch', branch, remote, dir]);
+    if (r.status !== 0) throw new Error(`Not pulled: ${r.stderr.trim().split('\n').slice(-2).join(' ')}`);
+    // Keep the token out of the clone's config: the remote is the proxy URL alone.
+    const root = await projectRoot(dir);
+    await writeProject(root, toFlag ?? 'default', { websiteId: site }).catch((error) => console.error(`Webly: pulled, but could not save the folder's link: ${error.message}`));
+    return print({ websiteId: site, dir, branch, remote,
+      next: 'Change the project here, then build and deploy it as usual (begin_deploy, then `webly deploy <folder> --ticket T`): the deploy pushes the source and the build together.' });
   }
 
   if (command === 'logout') {
@@ -1076,7 +1210,7 @@ async function main() {
     if (branchFlag !== undefined && ticketFlag === undefined) throw new Error('--branch works with --ticket: branches are for sites in an account. Call begin_deploy with the branch, then deploy with --ticket and --branch.');
     if (ticketFlag !== undefined) {
       if (anonymousFlag) throw new Error('--ticket deploys to the signed-in site the ticket names; --anonymous makes a throwaway anonymous one. Pass one, not both.');
-      return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: ticketFlag, force: forceFlag, allowSecrets: allowSecretsFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag }));
+      return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: ticketFlag, force: forceFlag, allowSecrets: allowSecretsFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag, source: !noSourceFlag }));
     }
     const setup = await mcpSetup();
     const connected = setup.claudeCode.configured || setup.codex.configured;

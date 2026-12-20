@@ -645,6 +645,18 @@ tell your person server code is invite-only, and build it static instead.
   --ticket <ticket>`: `dist/client` becomes the site's files and `dist/server`
   its server code. Files win; other paths and every POST, PUT or DELETE go to
   the server code. Preview at `urls.draft`, publish as usual.
+- **Project source:** the helper commits the project's files (git's view, never
+  `.env*`, keys, `node_modules` or the build) to the site's git repository and
+  pushes them before it deploys the build (needs git; without it the build goes
+  alone, with a warning). The source is never served, and a key in it blocks
+  publishing (`422 secret_in_source`). On another machine, `webly pull
+  <websiteId>` clones it (and links the folder) to change, rebuild and deploy;
+  without a shell, read it over MCP (`read_source_files`, `list_source_files`
+  with prefix `/_webly/source/`). For git yourself, `get_git_write_access`
+  gives push commands with a 15-minute Webly token (`WEBLY_GIT_TOKEN=<token>
+  <command>`, never in a URL); each push makes a draft version that needs a
+  build. If a deploy says someone changed the source since, pull, rebuild and
+  deploy again.
 - **Secrets** (API keys, database URLs) are read at runtime, never at build:
   `import { env } from "cloudflare:workers"; const url = await env.DATABASE_URL.get();`.
   Never put one in `.env`, `astro.config` or a `PUBLIC_` variable: it would be
