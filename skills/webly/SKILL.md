@@ -657,6 +657,18 @@ tell your person server code is invite-only, and build it static instead.
   <command>`, never in a URL); each push makes a draft version that needs a
   build. If a deploy says someone changed the source since, pull, rebuild and
   deploy again.
+- **Webly builds** (server-code invite, Hobby or Pro): without a machine that
+  can build, `rebuild_website` builds the project source from the site's repo
+  on Webly (lockfile picks npm, pnpm, yarn or bun; site variables as env, never
+  secrets) and answers 202 with a build. Follow it with `get_source_build` every
+  ~15 s; `succeeded` gives `resultVersion`, a new draft: preview it, then publish
+  that version. `failed` gives `error.reason` and the log: fix the source
+  (`str_replace` on `/_webly/source/...` makes a commit), rebuild. Publishing a
+  version whose source changed since its build (`needsBuild`) starts the build
+  instead (202, `published: false`), and that build goes live by itself when it
+  succeeds (`build.publish.state`: `published`, or `skipped` when someone wrote a
+  newer version meanwhile; then it's a draft). Building locally and deploying
+  still works.
 - **Secrets** (API keys, database URLs) are read at runtime, never at build:
   `import { env } from "cloudflare:workers"; const url = await env.DATABASE_URL.get();`.
   Never put one in `.env`, `astro.config` or a `PUBLIC_` variable: it would be
