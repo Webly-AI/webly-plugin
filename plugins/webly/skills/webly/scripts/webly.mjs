@@ -14,7 +14,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.10';
+export const VERSION = '0.16.12';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -78,9 +78,10 @@ const USAGE = `Usage: webly.mjs <command>
                               A build output from a project with a package.json also pushes the project's source (git's files,
                               .gitignore honoured; never .env*, keys, node_modules or the build) as a commit to the site's git
                               repository (needs git), so another machine or an MCP-only agent can change and rebuild it.
-                              Files over 1 MiB the build holds byte for byte (public/ images, models) stay out of it and
-                              are listed in .webly/source-media.json; webly pull fetches them back. --no-source leaves the
-                              source out (when its push fails, the error lists its size and largest files)
+                              Git holds text under 10 MB. Media, binaries and files >= 10,000,000 bytes go to R2.
+                              Project-only assets are private. Hosted builds and webly pull restore original paths
+                              from .webly/source-media.json. After git clone run webly media before building.
+                              --no-source leaves the source out (a failed push lists its size and largest files)
   pull [ws_…] [dir] [--branch NAME] [--no-media] [--force]
                               Signed in (webly login): git clone a site's project source into dir (default ., empty), or
                               git pull --ff-only inside an earlier clone, and link dir to the site, then fetch the media
@@ -322,6 +323,19 @@ const SOURCE_SKIP_DIRS = new Set(['node_modules', '.git', '.astro', '.next', '.n
 // Characters a Webly path can't hold (normalizeSourcePath on the server).
 const SOURCE_BAD_PATH = /[\x00-\x1f\x7f\\<>:"|?*#]/;
 
+// Reject links anywhere along the path, including a tracked directory replaced by a link.
+async function regularSourceFile(root, rel) {
+  const parts = rel.split('/');
+  let abs = root;
+  for (const [i, part] of parts.entries()) {
+    if (!part || part === '.' || part === '..' || SOURCE_SKIP_DIRS.has(part)) return null;
+    abs = join(abs, part);
+    const info = await lstat(abs).catch(() => null);
+    if (i === parts.length - 1 ? !info?.isFile() : !info?.isDirectory()) return null;
+  }
+  return abs;
+}
+
 /**
  * The project source to keep beside a build: when `output` is a build folder inside a project with a package.json
  * (root), its files, as git sees them (tracked plus untracked, .gitignore honoured) or, without git, every file but
@@ -349,8 +363,8 @@ export async function projectSource(root, output) {
   const files = [], skipped = [];
   for (const rel of rels) {
     if (rel === out || rel.startsWith(`${out}/`) || rel.split('/').some((s) => SOURCE_SKIP_DIRS.has(s)) || SOURCE_SECRET.test(rel)) continue;
-    const abs = join(realRoot, ...rel.split('/'));
-    if (!(await lstat(abs).catch(() => null))?.isFile()) continue; // deleted but still tracked, or a symlink
+    const abs = await regularSourceFile(realRoot, rel);
+    if (!abs) continue;
     if (basename(rel) === '.npmrc' && /_auth|_password/i.test(await readFile(abs, 'utf8').catch(() => ''))) continue;
     if (SOURCE_BAD_PATH.test(rel)) { skipped.push(rel); continue; }
     files.push({ path: SOURCE_PREFIX + rel, abs });
@@ -372,29 +386,74 @@ const hasGit = () => spawnSync('git', ['--version'], { stdio: 'ignore' }).status
 export const SOURCE_MEDIA_FILE = '.webly/source-media.json';
 const mib = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
-/**
- * The project files over 1 MiB that the build output holds byte for byte (public/ images, models, video): the deploy
- * stores them with the site anyway, so the source keeps { "<project path>": { path: "/<site path>", sha256, size } }
- * in SOURCE_MEDIA_FILE instead of the bytes. 42 MB of models in a source push is what made it fail (friction report).
- */
+// Shared with src/lib/gitText.ts. The standalone plugin cannot import API modules.
+const GIT_FILE_LIMIT = 10_000_000;
+const MEDIA_NAME = /\.(?:avif|bmp|gif|heic|ico|jpe?g|png|psd|svgz?|tiff?|webp|jxl|exr|hdr|dds|ktx2?|basis|mp[34]|m4[av]|webm|mov|avi|mkv|flac|ogg|wav|aac|opus|woff2?|[ot]tf|eot|glb|gltf|obj|ply|stl|fbx|dae|blend\d*|usdz?|usda|usdc|3ds|3dm|drc|splat|bin|wasm|pdf|zip|gz|tar|br|xz|7z|rar|bz2|zst|parquet|sqlite3?|db|onnx|safetensors)$/i;
+async function projectAsset(rel, abs, size) {
+  if (size >= GIT_FILE_LIMIT || MEDIA_NAME.test(rel)) return true;
+  const bytes = await readFile(abs);
+  return bytes.includes(0) || !isUtf8(bytes);
+}
+
+const MEDIA_DIRS = ['public', 'static'];
+
+/** Match by size first, then hash each candidate at most once, including renamed build output. */
 export async function sourceMedia(files, target, root) {
-  const bySize = new Map();
+  const bySize = new Map(), built = [];
   for (const f of await siteFiles(target, await stat(target), root)) {
+    if (f.path.startsWith('/_webly/') || SOURCE_BAD_PATH.test(f.path)) continue;
     const { size } = await stat(f.abs);
-    if (size > MAX_FILE_BYTES) bySize.set(size, [...(bySize.get(size) ?? []), f]);
+    if (!size) continue;
+    const bucket = bySize.get(size) ?? [];
+    bucket.push(f);
+    bySize.set(size, bucket);
+    built.push({ ...f, size });
   }
-  const hashes = new Map();
+  const hashes = new Map(), indexes = new Map();
   const hashOf = async (abs) => { if (!hashes.has(abs)) hashes.set(abs, await sha256Of(abs)); return hashes.get(abs); };
-  const media = {}, keep = [];
+  const media = Object.create(null), keep = [], uploads = [];
   for (const f of files) {
+    const rel = f.path.slice(SOURCE_PREFIX.length);
     const size = (await stat(f.abs)).size;
-    const candidates = bySize.get(size) ?? [];
-    let built = null;
-    for (const c of candidates) if (await hashOf(c.abs) === await hashOf(f.abs)) { built = c; break; }
-    if (built) media[f.path.slice(SOURCE_PREFIX.length)] = { path: built.path, sha256: await hashOf(f.abs), size };
-    else keep.push({ ...f, size });
+    if (!await projectAsset(rel, f.abs, size)) { keep.push({ ...f, size }); continue; }
+    if (!size) {
+      media[rel] = { empty: true, size, sha256: await hashOf(f.abs) };
+      continue;
+    }
+    const sha256 = await hashOf(f.abs);
+    if (MEDIA_DIRS.includes(rel.split('/')[0]) && size <= SITE_PART_SIZE && bySize.has(size)) {
+      if (!indexes.has(size)) {
+        const index = new Map();
+        for (const c of bySize.get(size)) index.set(await hashOf(c.abs), c.path);
+        indexes.set(size, index);
+      }
+      const path = indexes.get(size).get(sha256);
+      if (path) { media[rel] = { path, sha256, size }; continue; }
+    }
+    // No public copy: upload under this site's private storage, never add it to the deploy form.
+    const fp = size > SITE_PART_SIZE ? await fingerprint(f.abs, size) : { sha256 };
+    uploads.push({ path: '/' + rel, abs: f.abs, size, ...fp });
+    media[rel] = { storageHash: fp.sha256, sha256, size };
   }
-  return { keep, media };
+  // Ignored assets need an exact path match. Never invent a second spelling on a
+  // case-insensitive filesystem or mistake a skipped source file for an ignored one.
+  const inSource = new Set(files.map((f) => f.path.slice(SOURCE_PREFIX.length).normalize()));
+  if (!root) return { keep, media, uploads };
+  const realRoot = await realpath(root);
+  const output = relative(realRoot, await realpath(target)).split(sep).join('/');
+  for (const b of built) {
+    for (const dir of MEDIA_DIRS) {
+      const rel = dir + b.path;
+      if (rel.startsWith(output + '/') || inSource.has(rel.normalize()) || media[rel] || SOURCE_SECRET.test(rel) || SOURCE_BAD_PATH.test(rel)) continue;
+      const abs = await regularSourceFile(realRoot, rel);
+      if (!abs || (await stat(abs)).size !== b.size) continue;
+      const actual = relative(realRoot, await realpath(abs)).split(sep).join('/');
+      if (actual.normalize() !== rel.normalize()) continue;
+      const sha256 = await hashOf(abs);
+      if (sha256 === await hashOf(b.abs)) media[rel] = { path: b.path, sha256, size: b.size };
+    }
+  }
+  return { keep, media, uploads };
 }
 
 async function mediaEntries(read) {
@@ -431,13 +490,22 @@ async function mediaDestination(root, rel) {
   return { abs, have };
 }
 
+function validMediaEntry({ path, sha256, size, storageHash, empty }) {
+  const privateFile = storageHash !== undefined;
+  const validSource = empty === true ? size === 0 : size > 0 && (privateFile
+    ? typeof storageHash === 'string' && /^[0-9a-f]{64}$/.test(storageHash)
+    : typeof path === 'string' && path.startsWith('/'));
+  return validSource && /^[0-9a-f]{64}$/.test(sha256 ?? '') && Number.isSafeInteger(size);
+}
+
 /** Restore verified media from the first matching site URL, preserving local edits by default. */
-export async function restoreMedia(dir, bases, fetchImpl = fetch, { force = false, previous = new Map() } = {}) {
+export async function restoreMedia(dir, bases, fetchImpl = fetch, { force = false, previous = new Map(), downloadPrivate } = {}) {
   const root = await realpath(dir);
   const wanted = await mediaEntries((file) => readJson(join(root, file)));
   const result = { restored: [], present: 0, failed: [] };
-  for (const { rel, path, sha256, size } of wanted) {
-    if (typeof path !== 'string' || !path.startsWith('/') || !/^[0-9a-f]{64}$/.test(sha256 ?? '') || !Number.isSafeInteger(size) || size < 1) {
+  for (const { rel, path, sha256, size, storageHash, empty } of wanted) {
+    const privateFile = storageHash !== undefined;
+    if (!validMediaEntry({ path, sha256, size, storageHash, empty })) {
       result.failed.push({ path: rel, reason: 'invalid entry' }); continue;
     }
     let destination;
@@ -452,11 +520,13 @@ export async function restoreMedia(dir, bases, fetchImpl = fetch, { force = fals
       }
     }
     let reason = 'no site URL';
-    for (const base of bases) {
+    for (const base of privateFile || empty === true ? ['private storage'] : bases) {
       // Stage at the canonical root, away from manifest-selected directories during network I/O.
       const temporary = join(root, '.webly-' + randomUUID() + '.tmp');
       try {
-        const response = await fetchImpl(base.replace(/\/$/, '') + encodeURI(path), { headers: UA, signal: AbortSignal.timeout(300_000) });
+        const response = empty === true ? new Response(new Uint8Array()) : privateFile
+          ? await downloadPrivate(storageHash)
+          : await fetchImpl(base.replace(/\/$/, '') + encodeURI(path), { headers: UA, signal: AbortSignal.timeout(300_000) });
         if (!response.ok) {
           reason = `HTTP ${response.status} from ${base}`;
           await response.body?.cancel();
@@ -495,18 +565,60 @@ export async function restoreMedia(dir, bases, fetchImpl = fetch, { force = fals
  * Uses a throwaway git dir, so the project's own git is never touched. Returns the commit to name in the deploy, or
  * null (with a warning) when the source can't go: no git, a site without a repo, or not a project build.
  */
-export async function pushSource(base, ticket, root, target, { message, branch } = {}) {
+export async function pushSource(base, ticket, root, target, { message, branch, ticketGiven = true, onTicket = () => {} } = {}) {
   const src = await projectSource(root, target);
   src.files = src.files.filter((f) => f.path !== SOURCE_PREFIX + SOURCE_MEDIA_FILE); // rewritten below
   if (!src.files.length) return null;
   if (!hasGit()) { console.error('Webly: git is not installed, so the project source was not saved with this deploy. Install git and deploy again to keep it.'); return null; }
+  // A plain Git clone contains references only. Avoid silently deleting those inputs
+  // from a new commit if an agent skipped restoration before building.
+  const prior = await readJson(join(root, SOURCE_MEDIA_FILE));
+  const included = new Set(src.files.map(f => f.path));
+  const realRoot = await realpath(root);
+  const output = relative(realRoot, await realpath(target)).split(sep).join('/');
+  for (const [rel, entry] of Object.entries(prior ?? {})) {
+    const abs = !SOURCE_BAD_PATH.test(rel) && await regularSourceFile(realRoot, rel);
+    if (!abs) {
+      throw new Error(`Missing project asset ${rel}. Run webly media before building, or remove its entry from ${SOURCE_MEDIA_FILE} if the deletion was intentional.`);
+    }
+    if (included.has(SOURCE_PREFIX + rel)) continue;
+    // Public files that are also ignored can still match the build by path and hash below.
+    if (entry?.path && MEDIA_DIRS.includes(rel.split('/')[0]) && !await projectAsset(rel, abs, (await stat(abs)).size)) continue;
+    // A restored asset can match .gitignore. A manifest alone must never authorize
+    // uploading arbitrary ignored files, so require the exact restored bytes.
+    if (!entry || !validMediaEntry(entry) || SOURCE_SECRET.test(rel) || /(^|\/)(\.webly|\.npmrc)(\/|$)/i.test(rel)
+        || rel === output || rel.startsWith(output + '/') || (await stat(abs)).size !== entry.size
+        || await sha256Of(abs) !== entry.sha256 || !await projectAsset(rel, abs, entry.size)) {
+      throw new Error(`Cannot include ignored project asset ${rel}. Check its manifest entry and explicitly stage intentional edits with git add -f before deploying.`);
+    }
+    src.files.push({ path: SOURCE_PREFIX + rel, abs });
+  }
+  src.files.sort((a, b) => a.path.localeCompare(b.path));
+  const { keep, media, uploads } = await sourceMedia(src.files, target, root);
+  for (const rel of Object.keys(prior ?? {})) {
+    if (!included.has(SOURCE_PREFIX + rel) && !media[rel]) throw new Error(`Ignored asset ${rel} no longer matches the build. Check its entry in ${SOURCE_MEDIA_FILE}.`);
+  }
+  const sent = uploads.length ? await uploadLarge(base, ticket, uploads) : null;
+  if (sent) {
+    ticket = sent.ticket;
+    onTicket(ticket);
+  }
+  const finalizeMedia = async () => {
+    if (!sent) return;
+    const stored = await fetch(base + '/public/v1/deploys/source-media', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(300_000),
+      headers: { ...UA, Authorization: 'Bearer ' + ticket, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: sent.uploaded }),
+    });
+    if (!stored.ok) throw new Error('Not deployed: private asset upload could not be finalized (' + stored.status + ').');
+  };
   const res = await fetch(`${base}/public/v1/deploys/source`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { ...UA, Authorization: `Bearer ${ticket}` } });
   const access = await res.json().catch(() => ({}));
+  if (!res.ok && uploads.length) throw new Error('Not deployed: could not save private asset references. ' + (access.message || res.status));
   if (!res.ok) { console.error(`Webly: the project source was not saved with this deploy: ${access.message || `request failed (${res.status})`}.`); return null; }
   if (src.skipped.length) console.error(`Webly: kept out of the project source (a path git or Webly can't store): ${src.skipped.slice(0, 5).join(', ')}${src.skipped.length > 5 ? ', …' : ''}`);
   const gitDir = await mkdtemp(join(tmpdir(), 'webly-src-'));
   try {
-    const realRoot = await realpath(root);
     const g = (args, input) => gitWithToken(access.token, ['--git-dir', gitDir, '--work-tree', realRoot, ...args], { cwd: realRoot, input, env: { GIT_INDEX_FILE: join(gitDir, 'index') } });
     const must = (r, what) => { if (r.status !== 0) throw new Error(`Not deployed: ${what} failed: ${r.stderr.trim().split('\n').slice(-2).join(' ')}`); return r.stdout.trim(); };
     must(gitWithToken(access.token, ['init', '-q', '--bare', gitDir]), 'git init');
@@ -517,7 +629,6 @@ export async function pushSource(base, ticket, root, target, { message, branch }
       must(g(['fetch', '-q', '--depth', '1', access.remote, `+${ref}:refs/webly/base`]), 'fetching the site\'s source');
       baseCommit = must(g(['rev-parse', 'refs/webly/base']), 'reading the site\'s source');
     }
-    const { keep, media } = await sourceMedia(src.files, target, root);
     const rels = keep.map((f) => f.path.slice(SOURCE_PREFIX.length));
     // Literal: [slug].astro is a file name, not a glob that also picks up s.astro (or a file left out on purpose).
     must(g(['--literal-pathspecs', 'add', '--force', '--pathspec-from-file=-', '--pathspec-file-nul'], rels.join('\0')), 'staging the project');
@@ -527,22 +638,26 @@ export async function pushSource(base, ticket, root, target, { message, branch }
       must(g(['update-index', '--add', '--cacheinfo', `100644,${blob},${SOURCE_MEDIA_FILE}`]), 'writing the media list');
     }
     const bytes = keep.reduce((n, f) => n + f.size, 0);
-    const summary = `${keep.length} files, ${mib(bytes)}${left.length ? `; ${left.length} media files the build already holds (${mib(left.reduce((n, f) => n + f.size, 0))}) are listed in ${SOURCE_MEDIA_FILE} instead, and \`webly pull\` fetches them back` : ''}`;
+    const summary = `${keep.length} files, ${mib(bytes)}${left.length ? `; ${left.length} assets in R2 (${mib(left.reduce((n, f) => n + f.size, 0))}) are listed in ${SOURCE_MEDIA_FILE} instead, and \`webly pull\` fetches them back` : ''}`;
     const tree = must(g(['write-tree']), 'git write-tree');
     if (baseCommit && must(g(['rev-parse', `${baseCommit}^{tree}`]), 'reading the site\'s source') === tree) {
+      await finalizeMedia();
       console.error(`Webly: project source unchanged since commit ${baseCommit.slice(0, 7)} (${summary}).`);
       return baseCommit;
     }
     const set = (k) => spawnSync('git', ['config', k], { cwd: realRoot, encoding: 'utf8' }).stdout.trim();
     const who = set('user.name') && set('user.email') ? {} : { GIT_AUTHOR_NAME: 'Webly deploy', GIT_AUTHOR_EMAIL: 'deploy@webly.invalid', GIT_COMMITTER_NAME: 'Webly deploy', GIT_COMMITTER_EMAIL: 'deploy@webly.invalid' };
     const commit = must(gitWithToken(access.token, ['--git-dir', gitDir, 'commit-tree', tree, ...(baseCommit ? ['-p', baseCommit] : []), '-m', message || `Deploy from ${hostname()}`], { cwd: realRoot, env: who }), 'git commit');
+    // Keep uploads staged (and expirable) until Git is ready. A published
+    // manifest must never depend on a later client call to make its bytes durable.
+    await finalizeMedia();
     const pushed = g(['push', '-q', access.remote, `${commit}:${ref}`]);
     if (pushed.status !== 0) {
       if (/non-fast-forward|fetch first/i.test(pushed.stderr)) throw new Error(`Not deployed: someone changed the site's source since this deploy started. Run \`webly pull\` (or git pull in a clone) to bring their changes in, rebuild, then deploy again with a new ticket.`);
       const largest = [...keep].sort((a, b) => b.size - a.size).slice(0, 5).map((f) => `${f.path.slice(SOURCE_PREFIX.length)} (${mib(f.size)})`).join(', ');
       throw new Error(`Not deployed: pushing the project source to the site's git repository failed (${pushed.stderr.trim().split('\n').slice(-2).join(' ')}). ` +
-        `The source was ${summary}. Largest: ${largest}. Big binaries that aren't in the build are the usual cause: add them to .gitignore. ` +
-        'Or deploy again with --no-source to ship the build without its source (another machine then can\'t `webly pull` it). The same ticket works again until it expires.');
+        `The source was ${summary}. Largest: ${largest}. A push may be at most 64 MiB. Media, binaries and files of 10 MB or more are stored separately in R2. ` +
+        `Or deploy again with --no-source to ship the build without its source (another machine then can't \`webly pull\` it).${ticketGiven ? ' The same ticket works again until it expires.' : ''}`);
     }
     console.error(`Webly: pushed the project source: ${summary}, commit ${commit.slice(0, 7)}.`);
     return commit;
@@ -567,12 +682,16 @@ async function siteFiles(target, info, root) {
     const astro = await unsupportedAstroBuild(root ?? await projectRoot(target), target);
     if (astro) throw new Error(astro);
     if (await astroServerBuild(target)) {
+      for (const dir of ['client', 'server']) {
+        if (!(await lstat(join(target, dir))).isDirectory()) throw new Error(`Astro build directory must not be a symlink: ${dir}`);
+      }
       await walk(join(target, 'client'), join(target, 'client'), '/');
       await walk(join(target, 'server'), join(target, 'server'), '/_webly/server/');
       // The project's migrations/ (wrangler's layout, beside dist/) give the site its own D1 database, bound as env.DB.
       // A standalone dist/ may have no package or git marker. Preserve its sibling convention.
       const project = root ?? await projectRoot(target);
       const migrations = join(project === await realpath(target) && basename(target) === 'dist' ? dirname(resolve(target)) : project, 'migrations');
+      if ((await lstat(migrations).catch(() => null))?.isSymbolicLink()) throw new Error('The migrations directory must not be a symlink');
       const entries = await readdir(migrations, { withFileTypes: true }).catch((error) => {
         if (error.code === 'ENOENT') return [];
         throw new Error(`Cannot read migrations in ${migrations}: ${error.message}`, { cause: error });
@@ -967,7 +1086,7 @@ export async function serverEnvReads(root) {
  * Deploy a folder to a signed-in static site with a ticket from begin_deploy: the bytes go straight
  * to Webly from here, never through a tool call, and no API key is involved. The result is a draft.
  */
-async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, allowSecrets, message, branch, yes, source = true }) {
+async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, allowSecrets, message, branch, yes, source = true, ticketGiven = true }) {
   if (command !== 'deploy') throw new Error(`--ticket works with deploy, not ${command}.`);
   const { websiteId, branch: ticketBranch } = ticketClaims(ticket);
   branch ??= ticketBranch; // --branch only repeats what the ticket already names
@@ -1001,12 +1120,12 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
       if (missing.length) console.error(`Webly: the server code reads ${missing.map((n) => `env.${n}`).join(', ')}, but the site has no preview secret or variable by ${missing.length > 1 ? 'those names' : 'that name'}, so ${missing.length > 1 ? 'they are' : 'it is'} undefined on the draft and branches. Set ${missing.length > 1 ? 'them' : 'it'} with \`webly secret put NAME\` (or set_secret) and deploy again.`);
     }
   }
-  const sourceCommit = source && isDir ? await pushSource(base, ticket, root, target, { message, branch: onBranch }) : null;
-  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, allowSecrets: allowSecrets || undefined, message: message || undefined, branch: onBranch, sourceCommit: sourceCommit ?? undefined }, root);
   let deployTicket = ticket;
+  const sourceCommit = source && isDir ? await pushSource(base, ticket, root, target, { message, branch: onBranch, ticketGiven, onTicket: (renewed) => { deployTicket = renewed; } }) : null;
+  const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, allowSecrets: allowSecrets || undefined, message: message || undefined, branch: onBranch, sourceCommit: sourceCommit ?? undefined }, root);
   const uploaded = [...media];
   if (large.length) {
-    const sent = await uploadLarge(base, ticket, large);
+    const sent = await uploadLarge(base, deployTicket, large);
     deployTicket = sent.ticket;
     uploaded.push(...sent.uploaded);
   }
@@ -1171,7 +1290,7 @@ async function accessToken(base, { stale } = {}) {
 }
 
 /** One /v1 call as the signed-in person; retried once with a refreshed token on 401. */
-async function rest(base, method, path, { workspace, body } = {}) {
+async function rest(base, method, path, { workspace, body, raw = false } = {}) {
   const call = async (token) => fetch(`${base}/v1${path.replace(/^\/v1(?=\/)/, '')}`, {
     method, redirect: 'error', signal: AbortSignal.timeout(120_000),
     headers: { ...UA, Authorization: `Bearer ${token}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(workspace ? { 'X-Webly-Workspace': workspace } : {}) },
@@ -1180,11 +1299,14 @@ async function rest(base, method, path, { workspace, body } = {}) {
   const token = await accessToken(base);
   let response = await call(token);
   if (response.status === 401) response = await call(await accessToken(base, { stale: token }));
+  if (raw) return response;
   const text = await response.text();
   let data;
   try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
   return { ok: response.ok, status: response.status, body: data };
 }
+
+const privateDownloader = (base, site) => (hash) => rest(base, 'GET', `/websites/${site}/source-media/${hash}`, { raw: true });
 
 async function main() {
   const base = new URL(process.env.WEBLY_API_URL || 'https://api.webly.ai').origin;
@@ -1308,7 +1430,7 @@ async function main() {
       // The branch's preview first (it serves that line's head), then main's draft and the live site.
       const info = await rest(base, 'GET', `/websites/${site}`);
       const line = branchFlag ? await rest(base, 'GET', `/websites/${site}/branches/${encodeURIComponent(branchFlag)}`) : null;
-      media = await restoreMedia(dir, [line?.body?.url, info.body?.urls?.draft, info.body?.urls?.published].filter(Boolean), fetch, { force: forceFlag, previous });
+      media = await restoreMedia(dir, [line?.body?.url, info.body?.urls?.draft, info.body?.urls?.published].filter(Boolean), fetch, { force: forceFlag, previous, downloadPrivate: privateDownloader(base, site) });
       if (media.failed.length) process.exitCode = 1;
     }
     return print({ websiteId: site, dir, branch, remote,
@@ -1326,7 +1448,7 @@ async function main() {
     const info = await rest(base, 'GET', `/websites/${site}`);
     if (!info.ok) { process.exitCode = 1; return print({ status: info.status, ...info.body }); }
     const line = branchFlag ? await rest(base, 'GET', `/websites/${site}/branches/${encodeURIComponent(branchFlag)}`) : null;
-    const media = await restoreMedia(dir, [line?.body?.url, info.body?.urls?.draft, info.body?.urls?.published].filter(Boolean), fetch, { force: forceFlag });
+    const media = await restoreMedia(dir, [line?.body?.url, info.body?.urls?.draft, info.body?.urls?.published].filter(Boolean), fetch, { force: forceFlag, downloadPrivate: privateDownloader(base, site) });
     if (media.failed.length) process.exitCode = 1;
     return print({ websiteId: site, dir, restored: media.restored, alreadyHere: media.present, failed: media.failed });
   }
@@ -1498,7 +1620,7 @@ async function main() {
       const websiteId = siteFlag ?? entry.websiteId;
       const issued = await rest(base, 'POST', `/websites/${websiteId}/deploy/tickets`, { body: JSON.stringify(branchFlag ? { branch: branchFlag } : {}) });
       if (issued.ok) {
-        return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: issued.body.ticket, force: forceFlag, allowSecrets: allowSecretsFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag, source: !noSourceFlag }));
+        return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: issued.body.ticket, ticketGiven: false, force: forceFlag, allowSecrets: allowSecretsFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag, source: !noSourceFlag }));
       }
       // A linked site this sign-in can't see may be this machine's anonymous one: that path decides below.
       if (siteFlag || issued.status !== 404) {

@@ -673,17 +673,24 @@ tell your person server code is invite-only, and build it static instead.
 - **Project source:** the helper commits the project's files (git's view, never
   `.env*`, keys, `node_modules` or the build) to the site's git repository and
   pushes them before it deploys the build (needs git; without it the build goes
-  alone, with a warning). Files over 1 MiB the build already holds (`public/`
-  images, models) stay out and are listed in `.webly/source-media.json`. If the
-  push fails, the error gives the source's size and largest files: gitignore
-  big files the build doesn't need, or deploy with `--no-source`. The source is
+  alone, with a warning). Use `webly deploy <build folder>` for projects with assets.
+  The helper sends media (images, fonts, video, 3D models), binaries and files
+  of 10 MB or more (10,000,000 bytes) to R2. Git holds the smaller text files
+  and `.webly/source-media.json`. Project-only assets stay private. Reference
+  them in code by their original paths. Only build output is served.
+  The helper honors `.gitignore`, but records matching ignored copies from
+  `public/` and `static/` when the build includes them at the same path.
+  Hosted builds and `webly pull` restore assets. After a plain clone run
+  `webly media` before building. A raw Git push that includes an asset, even
+  in an intermediate commit, is refused. Use the helper to deploy instead.
+  `--no-source` deploys just the output and skips private project assets. The source is
   never served, and a key in it blocks publishing (`422 secret_in_source`). On
   another machine, `webly pull <websiteId>` clones it (links the folder and
   downloads its media, sha256-checked) to change, rebuild and deploy; in a
   `get_git_access` clone, `webly media` fetches the files in `.webly/media.json`.
   Both commands preserve local media edits and report conflicts. Use `--force`
   only when you intend to discard those edits. It applies to all listed media.
-  Without the helper, download each media file from the site's own URL (the
+  Without the helper, download public media from the site's own URL (the
   draft's `urls.draft` or the live address, plus its path) with `curl -fsSLo`.
   Python's `urllib` with its default User-Agent gets `403` (`error code: 1010`):
   send a User-Agent header, or use curl or `requests`. Don't fetch images or
