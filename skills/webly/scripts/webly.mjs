@@ -14,7 +14,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.6';
+export const VERSION = '0.16.7';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -45,7 +45,8 @@ const MAX_TICKET_FILES = 2000, MAX_TICKET_BYTES = 100 * 1024 * 1024;
 const TOKEN = /^wa_[A-Za-z0-9_-]{43}$/;
 
 const USAGE = `Usage: webly.mjs <command>
-  doctor [--brief]            Saved site, MCP setup and pending step on this machine (never creates anything)
+  doctor [--brief]            Saved site, MCP setup and pending step on this machine (never creates a site). Keeps a
+                              webly command in ~/.local/bin when that folder exists; its "command" field says what to type
   deploy <dir|file|payload.json> [--name N] [--to E] [--anonymous] [--yes]
                               Publish the folder to the site it is linked to in .webly/project.json (entry E, default
                               "default"). Unlinked, it updates this machine's anonymous site or creates one, then links the
@@ -836,6 +837,39 @@ const newer = (a, b) => {
   return false;
 };
 
+const SHIM_MARK = '# webly-shim';
+/**
+ * A `webly` command on PATH: a two-line script in ~/.local/bin (where Claude Code's own installer puts `claude`) that
+ * runs this helper. Plugin installs live under a versioned path, so `doctor` (every session start) rewrites it. Only
+ * an existing folder, and never over a `webly` that isn't ours. Returns the shim's path, or null.
+ */
+export async function ensureShim(dir = join(homedir(), '.local', 'bin'), helper = realpathSync(fileURLToPath(import.meta.url))) {
+  if (process.platform === 'win32' || !(await stat(dir).catch(() => null))?.isDirectory()) return null;
+  const target = join(dir, 'webly');
+  // Single quotes: the shell expands nothing inside them ($, backticks), and a ' in the path is closed, escaped, reopened.
+  const body = `#!/bin/sh\n${SHIM_MARK}: written by the Webly skill's helper; it follows the installed version.\nexec node '${helper.replaceAll("'", "'\\''")}' "$@"\n`;
+  // An entry we can't read (no read permission, a dangling link) is someone else's too: undefined, left alone.
+  const current = await lstat(target).then(() => readFile(target, 'utf8').catch(() => undefined), () => null);
+  if (current === undefined) return null;
+  if (current === body) return target;
+  if (current !== null && !current.includes(SHIM_MARK)) return null; // someone else's webly
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try { await writeFile(temporary, body, { mode: 0o755 }); await rename(temporary, target); return target; }
+  catch { await unlink(temporary).catch(() => {}); return null; }
+}
+
+/** "webly" when the first webly on PATH is this shim (another one earlier would run instead), else the direct node command. */
+export function commandFor(shim, path = process.env.PATH ?? '', helper = realpathSync(fileURLToPath(import.meta.url))) {
+  const direct = `node ${helper}`;
+  if (!shim) return direct;
+  for (const dir of path.split(':').filter(Boolean)) {
+    const candidate = join(dir, 'webly');
+    try { fs.accessSync(candidate, fs.constants.X_OK); } catch { continue; }
+    return candidate === shim ? 'webly' : direct;
+  }
+  return direct;
+}
+
 /** A newer published skill, with the command that updates this install, or null. Never fails. */
 export async function skillUpdate() {
   if (!LATEST_URL) return null;
@@ -1335,6 +1369,8 @@ async function main() {
       if (Object.keys(report.project.sites).length && await linkFromAbove(root)) report.project.fromParentFolder = true;
     } catch (error) { report.project = { error: error.message }; }
     report.update = await updateCheck;
+    const shim = await ensureShim().catch(() => null);
+    report.command = commandFor(shim);
     if (!brief) return print(report);
     const parts = [];
     const links = Object.entries(report.project.sites ?? {});

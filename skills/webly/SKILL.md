@@ -38,8 +38,11 @@ before changing a site that already uses the CMS or a managed blog, and before
 telling the person something is not supported. If this file and the live API disagree, trust the API.
 
 The helper that does every deterministic step is `scripts/webly.mjs` in this
-skill's folder (zero dependencies, Node 20+). Below, `webly` means
-`node <this skill's folder>/scripts/webly.mjs`.
+skill's folder (zero dependencies, Node 20+). Below, `webly` means that
+helper: `doctor` (run at every session start) puts a `webly` command in
+`~/.local/bin` and reports what to type as `command` (`webly`, or the full
+`node …/webly.mjs` path when that folder isn't on PATH). In zsh, don't keep
+`node …` in a variable (`$W deploy` doesn't word-split); type it out.
 
 ## Language
 
@@ -755,6 +758,12 @@ tell your person server code is invite-only, and build it static instead.
   or Supabase `@supabase/supabase-js` (service-role key as a live-only secret).
   TCP drivers (`pg`, `postgres`, Prisma on `pg`) don't work. Point `preview` at a
   database branch when there is one.
+- **When it fails or runs slow:** `get_server_logs` (target `draft`, `live`,
+  or `branch`) shows each request's status, CPU ms (limit 50; waiting on
+  `fetch` doesn't count) and outcome, uncaught errors and `console` output,
+  15–60 s after the request. Read it before guessing or adding debug fields
+  to responses. It can hold what the code printed about visitors: don't
+  paste it anywhere public.
 - **Who can call it (inbound):** the site's own pages only, by default. Webly
   refuses every other website's browser calls to the server code (`403
   origin_not_allowed`), cross-site form posts included, whatever the code
