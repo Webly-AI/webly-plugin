@@ -13,7 +13,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.2';
+export const VERSION = '0.16.3';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -250,11 +250,15 @@ export async function buildIfProject(target, runner = run, trust = {}) {
   }
   const fresh = [];
   for (const dir of BUILD_OUTPUTS) {
-    const info = await stat(join(target, dir, 'index.html')).catch(() => null);
-    if (info && info.mtimeMs >= started) fresh.push(join(target, dir));
+    const out = join(target, dir);
+    // An Astro server build keeps its pages in dist/client and its code in dist/server/entry.mjs (deploy maps both).
+    const info = await stat(join(out, await astroServerBuild(out) ? 'server/entry.mjs' : 'index.html')).catch(() => null);
+    if (info && info.mtimeMs >= started) fresh.push(out);
   }
   if (fresh.length === 1) { console.error(`Webly: deploying the build output ${fresh[0]}`); return fresh[0]; }
   if (fresh.length > 1) throw new Error(`The build wrote index.html to more than one folder (${fresh.join(', ')}). Run deploy on the output folder you mean.`);
+  const astro = await unsupportedAstroBuild(target);
+  if (astro) throw new Error(astro);
   throw new Error(`Built, but no index.html was written to ${BUILD_OUTPUTS.join('/, ')}/ by this build. Run deploy on the output folder.`);
 }
 
@@ -278,6 +282,24 @@ export async function siteName(target, isFile) {
 export async function astroServerBuild(dir) {
   const isDir = async (p) => (await stat(p).catch(() => null))?.isDirectory() ?? false;
   return await isDir(join(dir, 'client')) && !!(await stat(join(dir, 'server', 'entry.mjs')).catch(() => null));
+}
+
+/**
+ * @astrojs/cloudflare 15 builds into .cloudflare/output/v1/ (assets/ and bundle/) instead of dist/client and dist/server,
+ * and Webly doesn't run that layout yet. Without this check its dist/ is missing or stale and deploys as a plain folder,
+ * server code silently left out. A refusal message, or null when the project has no such build newer than `target`'s.
+ */
+export async function unsupportedAstroBuild(project, target) {
+  const v15 = await stat(join(project, '.cloudflare', 'output', 'v1', 'config.json')).catch(() => null);
+  if (!v15) return null;
+  if (target) {
+    const server = await astroServerBuild(target);
+    const entry = await stat(join(target, server ? 'server/entry.mjs' : 'index.html')).catch(() => null);
+    // A static page must be strictly newer to rule out a leftover page with the same timestamp.
+    if (entry?.isFile() && (server ? entry.mtimeMs >= v15.mtimeMs : entry.mtimeMs > v15.mtimeMs)) return null;
+  }
+  return `Not deployed: ${project} was built with @astrojs/cloudflare 15, which writes .cloudflare/output/ instead of dist/client and dist/server, and Webly doesn't run that layout yet. ` +
+    'Pin the versions Webly supports (`npm i astro@6 @astrojs/cloudflare@13`), rebuild, and deploy dist/ again.';
 }
 
 /** Where a built site's project source is kept (docs/server-code.md, "Project source"). Never served. */
@@ -393,6 +415,8 @@ async function siteFiles(target, info, root) {
         else if (entry.isFile()) found.push({ path: prefix + relative(root, abs).split(sep).join('/'), abs });
       }
     };
+    const astro = await unsupportedAstroBuild(root ?? await projectRoot(target), target);
+    if (astro) throw new Error(astro);
     if (await astroServerBuild(target)) {
       await walk(join(target, 'client'), join(target, 'client'), '/');
       await walk(join(target, 'server'), join(target, 'server'), '/_webly/server/');

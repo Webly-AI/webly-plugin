@@ -634,7 +634,10 @@ new one.
 
 A static site in an invited workspace on Hobby or Pro can run server code: an
 Astro build with the `@astrojs/cloudflare` adapter, nothing else for now
-(`400 server_code_astro_only`). Without the invite you get `404 invite_only`:
+(`400 server_code_astro_only`). Pin `astro@6` and `@astrojs/cloudflare@13`
+(`npm i astro@6 @astrojs/cloudflare@13`, the versions Webly is tested with):
+adapter 15, today's default, builds into `.cloudflare/output/` instead of
+`dist/`, which Webly doesn't run yet, and the helper refuses it. Without the invite you get `404 invite_only`:
 tell your person server code is invite-only, and build it static instead.
 
 - **Project:** `astro.config.mjs` with `adapter: cloudflare()`. Pages and
