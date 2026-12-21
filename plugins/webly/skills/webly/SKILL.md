@@ -651,10 +651,22 @@ tell your person server code is invite-only, and build it static instead.
 - **Project source:** the helper commits the project's files (git's view, never
   `.env*`, keys, `node_modules` or the build) to the site's git repository and
   pushes them before it deploys the build (needs git; without it the build goes
-  alone, with a warning). The source is never served, and a key in it blocks
-  publishing (`422 secret_in_source`). On another machine, `webly pull
-  <websiteId>` clones it (and links the folder) to change, rebuild and deploy;
-  without a shell, read it over MCP (`read_source_files`, `list_source_files`
+  alone, with a warning). Files over 1 MiB the build already holds (`public/`
+  images, models) stay out and are listed in `.webly/source-media.json`. If the
+  push fails, the error gives the source's size and largest files: gitignore
+  big files the build doesn't need, or deploy with `--no-source`. The source is
+  never served, and a key in it blocks publishing (`422 secret_in_source`). On
+  another machine, `webly pull <websiteId>` clones it (links the folder and
+  downloads its media, sha256-checked) to change, rebuild and deploy; in a
+  `get_git_access` clone, `webly media` fetches the files in `.webly/media.json`.
+  Both commands preserve local media edits and report conflicts. Use `--force`
+  only when you intend to discard those edits. It applies to all listed media.
+  Without the helper, download each media file from the site's own URL (the
+  draft's `urls.draft` or the live address, plus its path) with `curl -fsSLo`.
+  Python's `urllib` with its default User-Agent gets `403` (`error code: 1010`):
+  send a User-Agent header, or use curl or `requests`. Don't fetch images or
+  video with `read_source_files`: binaries come back as base64 through your
+  context. Without a shell, read it over MCP (`read_source_files`, `list_source_files`
   with prefix `/_webly/source/`). For git yourself, `get_git_write_access`
   gives push commands with a 15-minute Webly token (`WEBLY_GIT_TOKEN=<token>
   <command>`, never in a URL); each push makes a draft version that needs a
