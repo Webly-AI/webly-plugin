@@ -166,10 +166,11 @@ update of that site, never a new one. `webly deploy` stops, without publishing,
 and says why when:
 
 - **The linked site isn't this machine's anonymous site** (it was claimed, or
-  the link came from someone else). Update it with a deploy ticket: call
+  the link came from someone else). If `doctor` says `signedIn: true` (`webly
+  login`), run `webly deploy <folder> --message "<subject>" --body "<what
+  changed and why>"`: it gets its own deploy ticket. Otherwise call
   `begin_deploy` with the site's id, then `webly deploy <folder> --ticket
-  <ticket> --message "<subject>" --body "<what changed and why>"` (**Working
-  over MCP**). If `begin_deploy` is a 404 (a fork, another
+  <ticket> --message … --body …` (**Working over MCP**). If `begin_deploy` is a 404 (a fork, another
   account, a deleted site), ask the person whether to make a new site; never
   make one on your own.
 - **The folder isn't linked and this machine is connected to an account.**
@@ -430,8 +431,10 @@ as the person. The token stays in the helper; never ask for it or print it.
    when the person asks. For a folder on disk (a build's `dist/`, anything with
    bundles or images), call `begin_deploy` with the site's id and straight away
    run `webly deploy <folder> --ticket <ticket> --message "<subject>" --body
-   "<what changed and why>"` (the ticket lasts 5 minutes and one deploy; never
-   echo it back to the person; a project folder with a build script needs
+   "<what changed and why>"` (signed in with `webly login`, drop `--ticket`
+   and pass `--site <websiteId>` if the folder isn't linked: no `begin_deploy`
+   needed. A ticket lasts 5 minutes, and a deploy that wrote nothing leaves it
+   usable; never echo it back to the person; a project folder with a build script needs
    `--yes` too, as above). Every write (deploy, `put_source_file`,
    `str_replace`, deletes) takes a message, written like a git commit message:
    a subject line of what changed, about 50 characters, imperative ("Show
@@ -552,9 +555,9 @@ the person wants to see before it reaches main, or when several agents work on
 one site at once (one branch each). `create_branch` (name: lowercase letters,
 digits, inner hyphens), then pass `branch: "<name>"` to every read and write
 (`put_source_file`, `str_replace`, `deploy_files`, `read_source_files`,
-`list_versions`…). A folder on disk: `begin_deploy` with `branch`, then
-`webly deploy <folder> --ticket <ticket> --branch <name>` (the same branch, or
-`ticket_branch_mismatch`). Give the person the
+`list_versions`…). A folder on disk: `webly deploy <folder> --branch <name>`
+when signed in (`webly login`), else `begin_deploy` with `branch`, then
+`webly deploy <folder> --ticket <ticket>` (the ticket names the branch). Give the person the
 branch's `url` to preview it.
 
 A site has up to Free 2, Hobby 8, Pro 20 open branches, plus main; merging or
@@ -644,8 +647,8 @@ tell your person server code is invite-only, and build it static instead.
   endpoints that run per request say `export const prerender = false`;
   everything else is prerendered and served as files. Don't use Astro sessions
   (no `SESSION` store is provided).
-- **Deploy:** `npm run build`, then `begin_deploy` and `webly deploy dist
-  --ticket <ticket>`: `dist/client` becomes the site's files and `dist/server`
+- **Deploy:** `npm run build`, then `webly deploy dist` (signed in) or
+  `begin_deploy` and `webly deploy dist --ticket <ticket>`: `dist/client` becomes the site's files and `dist/server`
   its server code. Files win; other paths and every POST, PUT or DELETE go to
   the server code. Preview at `urls.draft`, publish as usual.
 - **Project source:** the helper commits the project's files (git's view, never
@@ -691,7 +694,18 @@ tell your person server code is invite-only, and build it static instead.
   (`400 server_code_key_in_bundle`, rotate that key). To set one, your person
   signs this machine in once (`webly login`), then pipe the value so it never
   passes through you: `<command that prints it> | webly secret put NAME --site <websiteId>`
-  (`--scope live|preview|both`, default both; `webly secret list`, `webly secret rm NAME`).
+  (`--scope live|preview|both`, default both; `preview` is the draft and every
+  branch, `live` the published site; `webly secret list`, `webly secret rm NAME`).
+  A deploy warns when your source reads `env.NAME` and the site has no preview
+  secret or variable `NAME`. Locally (`astro dev`), secrets come from
+  `.dev.vars` (keep it gitignored; the helper never sends it) as plain strings
+  without `.get()`: read them with
+  `const v = typeof s === "string" ? s : await s.get()`.
+- **Caching an upstream API** (the usual reason for server code: hide a key):
+  keep a module-level cache (per isolate, a few seconds to minutes), or
+  `caches.default` for a shared one, and send `Cache-Control` on your answer.
+  Every request runs at most 50 ms CPU (waiting on `fetch` doesn't count) and
+  50 subrequests.
   Only if your person pastes a value to you, `set_secret` over MCP; don't repeat it.
   A setting that isn't secret (a public API URL, a flag) can be a variable instead:
   `set_secret` with `type: "variable"`, read as a plain string (`env.NAME`). A site

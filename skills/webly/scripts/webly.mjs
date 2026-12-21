@@ -14,7 +14,7 @@ import { resolve4, resolveCname } from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.4';
+export const VERSION = '0.16.6';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -49,8 +49,10 @@ const USAGE = `Usage: webly.mjs <command>
   deploy <dir|file|payload.json> [--name N] [--to E] [--anonymous] [--yes]
                               Publish the folder to the site it is linked to in .webly/project.json (entry E, default
                               "default"). Unlinked, it updates this machine's anonymous site or creates one, then links the
-                              folder. Refuses, without publishing, when the linked site is in an account (begin_deploy over
-                              MCP, then --ticket), when the folder is unlinked but this machine is connected to an account (link it first;
+                              folder. A site in an account deploys as with --ticket: signed in (webly login), the helper asks
+                              for the ticket itself (--site ws_… names a site the folder isn't linked to yet, --branch a
+                              branch); otherwise it refuses (begin_deploy over MCP, then --ticket). A link file found in a
+                              folder above the working one needs --site to confirm. Also refuses when the folder is unlinked but this machine is connected to an account (link it first;
                               --anonymous publishes a throwaway site anyway, never over this machine's existing one;
                               replace --anonymous discards that). Edits made to the site elsewhere since this
                               machine's last deploy are replaced and reported as "replaced". A project with a package.json
@@ -60,7 +62,7 @@ const USAGE = `Usage: webly.mjs <command>
                               person's own project). Without a terminal to ask on and without --yes it refuses.
   deploy <dir|file> --ticket T [--message M [--body B]] [--branch NAME] [--to E] [--force] [--allow-secrets P,P] [--yes]
                               Signed in: upload the folder to a static site with the ticket from the begin_deploy MCP tool
-                              (5 minutes, one deploy). Makes a draft; publish_website after the person approves. --message
+                              (5 minutes; a deploy that wrote nothing leaves it usable; --branch defaults to the ticket's). Makes a draft; publish_website after the person approves. --message
                               is the commit subject, what changed in one line ("Button reads Start here"); --body says what
                               changed and why in plain words. The site's History shows both. Up to 2000
                               files; those up to 1 MiB go in one request of up to 100 MiB, bigger ones (images, video)
@@ -679,7 +681,7 @@ async function uploadLarge(base, ticket, large) {
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const d = result.details ?? {};
-    if (response.status === 401) throw new Error('Not deployed: the ticket is invalid or expired (they last 5 minutes and work once). Get a new one with begin_deploy and run this again straight away.');
+    if (response.status === 401) throw new Error('Not deployed: the ticket is invalid or expired (they last 5 minutes, and only until the site changes). Get a new one with begin_deploy, or run this signed in (`webly login`) without --ticket.');
     if (d.reason === 'storage_limit') throw new Error(`Not deployed: ${result.message}`);
     if (d.reason === 'file_too_large') throw new Error(`Not deployed: ${d.file} is larger than this plan's ${Math.floor(d.limit / 1024 / 1024)} MiB per-file limit. Nothing was sent.`);
     throw new Error(`Not deployed: ${result.message || `request failed (${response.status})`}${d.reason ? ` [${d.reason}]` : ''}`);
@@ -713,7 +715,7 @@ async function uploadLarge(base, ticket, large) {
       if (put.ok) return;
       // Network errors, timeouts, rate limits and 5xx pass; a 4xx (expired URL, bad signature, hash mismatch) won't.
       const transient = typeof put.status !== 'number' || put.status === 408 || put.status === 429 || put.status >= 500;
-      if (attempt === 3 || !transient) throw new Error(`Not deployed: uploading ${job.label} failed (${put.status}). Run the deploy again with a new ticket from begin_deploy; what already uploaded won't be sent again.`);
+      if (attempt === 3 || !transient) throw new Error(`Not deployed: uploading ${job.label} failed (${put.status}). Run the deploy again (the same ticket works until it expires); what already uploaded won't be sent again.`);
       await new Promise((r) => setTimeout(r, attempt * 2000));
     }
   };
@@ -896,12 +898,45 @@ function run(cmd, args, cwd) {
 }
 
 /**
+ * Whether the project root (where .webly/project.json was found) is above the folder the agent works in: a folder
+ * with no package.json or .git of its own climbs to the nearest one, which may link another project's site.
+ */
+export async function linkFromAbove(root, cwd = process.cwd()) {
+  const here = await realpath(cwd).catch(() => resolve(cwd));
+  return here !== root && here.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+/**
+ * The env names a project's own server code reads (`env.NAME`, `env["NAME"]`, `Astro.locals.runtime.env.NAME`) in
+ * src/, minus process.env / import.meta.env (build-time) and the bindings Webly provides. For a pre-deploy warning only.
+ */
+export async function serverEnvReads(root) {
+  const names = new Set();
+  const walk = async (dir) => {
+    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const abs = join(dir, entry.name);
+      if (entry.isDirectory()) { if (!SOURCE_SKIP_DIRS.has(entry.name)) await walk(abs); continue; }
+      if (!/\.(m?[jt]sx?|astro)$/.test(entry.name)) continue;
+      const text = await readFile(abs, 'utf8').catch(() => '');
+      for (const m of text.matchAll(/\benv(?:\.([A-Z_][A-Z0-9_]*)\b|\[\s*['"]([A-Z_][A-Z0-9_]*)['"]\s*\])/g)) {
+        if (/(process|import\.meta)\.$/.test(text.slice(Math.max(0, m.index - 12), m.index))) continue;
+        names.add(m[1] ?? m[2]);
+      }
+    }
+  };
+  await walk(join(root, 'src'));
+  for (const provided of ['DB', 'ASSETS', 'SESSION', 'IMAGES']) names.delete(provided);
+  return [...names].sort();
+}
+
+/**
  * Deploy a folder to a signed-in static site with a ticket from begin_deploy: the bytes go straight
  * to Webly from here, never through a tool call, and no API key is involved. The result is a draft.
  */
 async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, allowSecrets, message, branch, yes, source = true }) {
   if (command !== 'deploy') throw new Error(`--ticket works with deploy, not ${command}.`);
-  const { websiteId } = ticketClaims(ticket);
+  const { websiteId, branch: ticketBranch } = ticketClaims(ticket);
+  branch ??= ticketBranch; // --branch only repeats what the ticket already names
   if (entry && entry.websiteId !== websiteId) {
     throw new Error(`Not deployed: the ticket is for ${websiteId}, but this folder is linked${entryName === 'default' ? '' : ` as "${entryName}"`} to ${entry.websiteId}${entry.name ? ` ("${entry.name}")` : ''} in ${projectFile(root)}. ` +
       `Call begin_deploy with websiteId ${entry.websiteId}, or, if the person wants this folder on the other site, \`webly link ${websiteId}\` first.`);
@@ -922,6 +957,16 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
   if (mirrored && (known ?? 0) < headVersion) console.error(`Webly: this clone is at version ${known}, the site at ${headVersion}.${pull}`);
   // media.json sits at the clone's root even when the build output (dist/) is what gets deployed.
   const media = isDir ? await mirrorMedia(argument, target) : [];
+  if (isDir && await astroServerBuild(target) && (await readJson(LOGIN_FILE))?.api === base) {
+    // A name the code reads but nobody set is undefined at runtime; say so before the draft is tested.
+    const reads = await serverEnvReads(root);
+    const set = reads.length ? await rest(base, 'GET', `/websites/${websiteId}/secrets`).catch(() => null) : null;
+    if (set?.ok) {
+      const preview = new Set((set.body?.data ?? []).filter((x) => [x.scopes].flat().some((sc) => sc === 'preview' || sc === 'both')).map((x) => x.name));
+      const missing = reads.filter((n) => !preview.has(n));
+      if (missing.length) console.error(`Webly: the server code reads ${missing.map((n) => `env.${n}`).join(', ')}, but the site has no preview secret or variable by ${missing.length > 1 ? 'those names' : 'that name'}, so ${missing.length > 1 ? 'they are' : 'it is'} undefined on the draft and branches. Set ${missing.length > 1 ? 'them' : 'it'} with \`webly secret put NAME\` (or set_secret) and deploy again.`);
+    }
+  }
   const sourceCommit = source && isDir ? await pushSource(base, ticket, root, target, { message, branch: onBranch }) : null;
   const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, allowSecrets: allowSecrets || undefined, message: message || undefined, branch: onBranch, sourceCommit: sourceCommit ?? undefined }, root);
   let deployTicket = ticket;
@@ -941,13 +986,13 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
     const d = result.details ?? {};
     if (d.reason === 'would_revert') {
       throw new Error(`Not deployed: this would undo changes made to the site since this folder last deployed it (version ${d.baseVersion}, now ${d.headVersion}): ${(d.paths ?? []).join(', ')}. ` +
-        'Read the live files with read_source_files, merge those changes into the local project, rebuild, then get a new ticket with begin_deploy and deploy again. ' +
-        `Or tell the person what would be undone and, only with their OK, deploy again with a new ticket and --force (earlier versions are kept either way).${pull}`);
+        'Read the live files with read_source_files, merge those changes into the local project, rebuild, then deploy again. ' +
+        `Or tell the person what would be undone and, only with their OK, deploy again with --force (earlier versions are kept either way).${pull}`);
     }
     if (d.reason === 'would_remove') {
       throw new Error(`Not deployed: the site has files this folder doesn't, and this deploy would remove them: ${(d.paths ?? []).join(', ')}. ` +
-        'If they should stay, add them to the folder (read_source_files has their content) and deploy again with a new ticket from begin_deploy. ' +
-        `If the folder is the whole site and the person agrees they should go, deploy again with a new ticket and --force (earlier versions are kept either way).${pull}`);
+        'If they should stay, add them to the folder (read_source_files has their content) and deploy again. ' +
+        `If the folder is the whole site and the person agrees they should go, deploy again with --force (earlier versions are kept either way).${pull}`);
     }
     const listed = media.find((f) => f.path === d.file);
     if (d.reason === 'upload_missing' && listed) {
@@ -957,12 +1002,12 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
       const where = (d.findings ?? []).map((f) => `${f.path} line ${f.line}: ${f.label} (${f.preview})`).join('; ');
       throw new Error(`Not deployed: files sent to visitors' browsers hold what looks like a secret key: ${where}. ` +
         'Take it out of those files, store it with set_secret (or `webly secret put NAME`) and read it only in server code as env.NAME. If it was ever deployed or shared before, rotate it. ' +
-        'Only if the person confirms it is meant to be public, deploy again with a new ticket and --allow-secrets <path,path>.');
+        'Only if the person confirms it is meant to be public, deploy again with --allow-secrets <path,path>.');
     }
     if (d.reason === 'source_commit_stale') throw new Error('Not deployed: someone pushed to the site\'s source while this deploy ran. Run `webly pull` to bring their changes in, rebuild, then deploy again with a new ticket.');
     if (d.reason === 'ticket_branch_mismatch') throw new Error(`Not deployed: the ticket was issued for another branch than ${onBranch ? `"${onBranch}"` : 'main'}. Call begin_deploy with the same branch you pass to --branch (none for main) and deploy again.`);
     if (d.reason === 'branch_not_found') throw new Error(`Not deployed: the site has no open branch named "${onBranch}". list_branches shows them; create_branch makes one (then a new ticket from begin_deploy).`);
-    if (response.status === 401) throw new Error('Not deployed: the ticket is invalid or expired (they last 5 minutes and work once). Get a new one with begin_deploy and run this again straight away.');
+    if (response.status === 401) throw new Error('Not deployed: the ticket is invalid or expired (they last 5 minutes, and only until the site changes). Get a new one with begin_deploy, or run this signed in (`webly login`) without --ticket.');
     if (response.status === 409 && d.expectedHeadVersion !== undefined) throw new Error('Not deployed: the site changed after this ticket was issued. Get a new ticket with begin_deploy and deploy again.');
     throw new Error(`Not deployed: ${result.message || `request failed (${response.status})`}${d.reason ? ` [${d.reason}]` : ''}`);
   }
@@ -1122,7 +1167,7 @@ async function main() {
   };
   const nameFlag = option('--name'), folderFlag = option('--folder');
   const toggle = (flag) => { const at = argv.indexOf(flag); if (at !== -1) argv.splice(at, 1); return at !== -1; };
-  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force'), yesFlag = toggle('--yes'), allowSecretsFlag = option('--allow-secrets'), noSourceFlag = toggle('--no-source'), noMediaFlag = toggle('--no-media');
+  const toFlag = option('--to'), asFlag = option('--as'), ticketFlag = option('--ticket'), messageFlag = option('--message'), bodyFlag = option('--body'), branchFlag = option('--branch'), anonymousFlag = toggle('--anonymous'), forceFlag = toggle('--force'), yesFlag = toggle('--yes'), allowSecretsFlag = option('--allow-secrets'), noSourceFlag = toggle('--no-source'), noMediaFlag = toggle('--no-media'), siteFlag = option('--site');
   const [command, argument, extra] = argv;
   const print = (value) => console.log(typeof value === 'string' ? value : JSON.stringify(value, null, 2));
   const readPending = async () => (await readFile(PENDING_FILE, 'utf8').catch(() => '')).trim() || null;
@@ -1178,7 +1223,7 @@ async function main() {
   }
 
   if (command === 'secret') {
-    const sub = argument, name = extra, scope = option('--scope'), siteFlag = option('--site');
+    const sub = argument, name = extra, scope = option('--scope');
     const usage = 'Usage: webly.mjs secret put NAME | list | rm NAME  [--site ws_…] [--scope live|preview|both]  (put reads the value from stdin)';
     if (!['put', 'list', 'rm'].includes(sub) || (sub !== 'list' && !name)) throw new Error(usage);
     if (scope !== undefined && !['live', 'preview', 'both'].includes(scope)) throw new Error(usage);
@@ -1234,13 +1279,12 @@ async function main() {
     }
     return print({ websiteId: site, dir, branch, remote,
       ...(media && (media.restored.length || media.failed.length) && { media: { restored: media.restored.length, alreadyHere: media.present, failed: media.failed } }),
-      next: 'Change the project here, then build and deploy it as usual (begin_deploy, then `webly deploy <folder> --ticket T`): the deploy pushes the source and the build together.' });
+      next: 'Change the project here, then build and deploy it with `webly deploy <build folder>` (signed in, it needs no ticket): the deploy pushes the source and the build together.' });
   }
 
   if (command === 'media') {
     // Media a clone lists in .webly/source-media.json or .webly/media.json instead of holding, fetched back from the site.
     const dir = resolve(argument ?? '.');
-    const siteFlag = option('--site');
     const linked = (await readProject(await projectRoot(dir)).catch(() => ({ sites: {} }))).sites[toFlag ?? 'default']?.websiteId;
     const remote = /\/(ws_[\w-]+?)(?:\.git)?\s/.exec(run('git', ['remote', '-v'], dir).output)?.[1]; // a get_git_access clone
     const site = siteFlag ?? linked ?? remote;
@@ -1288,11 +1332,13 @@ async function main() {
     try {
       const root = await projectRoot(process.cwd());
       report.project = { root, file: projectFile(root), sites: (await readProject(root)).sites };
+      if (Object.keys(report.project.sites).length && await linkFromAbove(root)) report.project.fromParentFolder = true;
     } catch (error) { report.project = { error: error.message }; }
     report.update = await updateCheck;
     if (!brief) return print(report);
     const parts = [];
     const links = Object.entries(report.project.sites ?? {});
+    if (links.length && report.project.fromParentFolder) parts.push(`the link file ${report.project.file} is in a folder above this one, so it may belong to another project: check it before deploying (deploy asks for --site).`);
     if (links.length) parts.push(`this folder deploys to ${links.map(([entry, s]) => `${s.name ? `"${s.name}" ` : ''}(${s.websiteId}${s.url ? `, ${s.url}` : ''})${entry === 'default' ? '' : ` as "${entry}"`}`).join(', ')}.`);
     if (report.project.error) parts.push(report.project.error);
     if (report.site) {
@@ -1403,13 +1449,35 @@ async function main() {
     const entryName = toFlag ?? 'default';
     const entry = (await readProject(root)).sites[entryName];
     if (bodyFlag && !messageFlag) throw new Error('--body needs --message (the subject line it goes under).');
-    if (branchFlag !== undefined && ticketFlag === undefined) throw new Error('--branch works with --ticket: branches are for sites in an account. Call begin_deploy with the branch, then deploy with --ticket and --branch.');
+    if (siteFlag !== undefined && !/^ws_[\w-]+$/.test(siteFlag)) throw new Error('--site takes a site id (ws_…, from list_websites).');
+    const signedIn = (await readJson(LOGIN_FILE))?.api === base;
+    if (siteFlag !== undefined && anonymousFlag) throw new Error('--site names a site in an account; --anonymous publishes a throwaway one. Pass one, not both.');
+    if (siteFlag !== undefined && ticketFlag === undefined && !signedIn) throw new Error('--site needs a sign-in: run `webly login` and deploy again, or begin_deploy over MCP and pass --ticket.');
+    if (entry && !siteFlag && ticketFlag === undefined && await linkFromAbove(root)) {
+      throw new Error(`Not deployed: this folder has no .webly/project.json of its own; the link came from ${projectFile(root)}, a folder above it, and points at ${entry.name ? `"${entry.name}" ` : ''}${entry.websiteId}. ` +
+        `If that is this project's site, deploy again with --site ${entry.websiteId}; otherwise pass --site with that site's id (or deploy from the project's own folder).`);
+    }
+    if (ticketFlag === undefined && signedIn && !anonymousFlag && (siteFlag || entry)) {
+      // Signed in (webly login): ask for the ticket here instead of a begin_deploy round trip and a pasted ticket.
+      const websiteId = siteFlag ?? entry.websiteId;
+      const issued = await rest(base, 'POST', `/websites/${websiteId}/deploy/tickets`, { body: JSON.stringify(branchFlag ? { branch: branchFlag } : {}) });
+      if (issued.ok) {
+        return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: issued.body.ticket, force: forceFlag, allowSecrets: allowSecretsFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag, source: !noSourceFlag }));
+      }
+      // A linked site this sign-in can't see may be this machine's anonymous one: that path decides below.
+      if (siteFlag || issued.status !== 404) {
+        const d = issued.body?.details ?? {};
+        throw new Error(`Not deployed: ${issued.body?.message ?? `could not get a deploy ticket (${issued.status})`}${d.reason ? ` [${d.reason}]` : ''}`);
+      }
+    }
+    if (branchFlag !== undefined && ticketFlag === undefined) throw new Error('--branch is for sites in an account: sign in with `webly login` and deploy again (add --site ws_… if this folder isn\'t linked), or call begin_deploy with the branch and deploy with its --ticket.');
     if (ticketFlag !== undefined) {
       if (anonymousFlag) throw new Error('--ticket deploys to the signed-in site the ticket names; --anonymous makes a throwaway anonymous one. Pass one, not both.');
       return print(await ticketDeploy(base, { command, argument, root, entryName, entry, ticket: ticketFlag, force: forceFlag, allowSecrets: allowSecretsFlag, message: [messageFlag, bodyFlag].filter(Boolean).join('\n\n'), branch: branchFlag, yes: yesFlag, source: !noSourceFlag }));
     }
     const setup = await mcpSetup();
-    const connected = setup.claudeCode.configured || setup.codex.configured;
+    // Signed in with `webly login` counts too: its sites belong in the account, not in a new anonymous one.
+    const connected = signedIn || setup.claudeCode.configured || setup.codex.configured;
     let token = await savedCredential(base);
     let site = null;
     if (token) {
@@ -1433,6 +1501,7 @@ async function main() {
     if (!entry && connected && !anonymousFlag) {
       throw new Error(`Not deployed: this folder isn't linked to a Webly site yet (${projectFile(root)}), and this machine is connected to a Webly account, so nothing was published anonymously. ` +
         `If the Webly MCP tools are loaded, call list_websites: if one of them is this project, run \`webly link <websiteId>${entryName === 'default' ? '' : ` --as ${entryName}`}\` and deploy again; otherwise create_website (kind "static") and link that. ` +
+        (signedIn ? `Signed in, \`webly deploy ${argument} --site <websiteId>\` deploys to that site and links this folder. ` : '') +
         'If the tools are not loaded, ask the person to start a new session (or run /reload-plugins). ' +
         (site ? `This machine also has an unclaimed anonymous site "${site.name}" (${site.urls?.published ?? site.id}); claim it only if the person wants that one. ` : '') +
         (site ? `For a throwaway anonymous site anyway, \`webly replace ${argument} --anonymous\` discards that one for a new URL; it takes that site offline, so only with the person's explicit OK.` : 'For a throwaway anonymous site anyway, rerun with --anonymous.'));
