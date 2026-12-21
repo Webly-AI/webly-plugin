@@ -254,8 +254,11 @@ Managing shared files over MCP (the dashboard's Files page does the same):
   `level-4/gym`, `to` `gym` takes it to the top; `to` `level-4/gym` puts a top
   folder inside another. It runs in the background: poll `get_folder_move`
   until `done`, then share its `url`. Old links redirect for 90 days, so
-  nothing breaks, but say the link changed. Never move a folder by moving its
-  files one by one.
+  nothing breaks, but say the link changed. `toWebsiteId` moves it into
+  another Files project: any in this workspace (Free too), or one in another
+  workspace where your person can add files (Hobby and Pro both sides; ask
+  which project first). Never move a folder by moving
+  its files one by one.
 - **Counting files:** use `list_objects` with `folder` (page until no
   `nextCursor`), never a crawl of the folder page. A folder of more than 500
   files downloads as a zip in parts: `?zip` on it lists `?zip&part=1`…, 500
