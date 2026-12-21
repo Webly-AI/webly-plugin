@@ -250,6 +250,16 @@ Managing shared files over MCP (the dashboard's Files page does the same):
 - `move_object` moves a file into another folder (or, with no folder, gives it
   a link of its own). **Its link changes and the old one stops working**: say
   so first, then share the new `url`.
+- `move_folder` moves a whole folder (or subfolder) up or down: `from`
+  `level-4/gym`, `to` `gym` takes it to the top; `to` `level-4/gym` puts a top
+  folder inside another. It runs in the background: poll `get_folder_move`
+  until `done`, then share its `url`. Old links redirect for 90 days, so
+  nothing breaks, but say the link changed. Never move a folder by moving its
+  files one by one.
+- **Counting files:** use `list_objects` with `folder` (page until no
+  `nextCursor`), never a crawl of the folder page. A folder of more than 500
+  files downloads as a zip in parts: `?zip` on it lists `?zip&part=1`…, 500
+  files each.
 - `delete_object` / `delete_folder` delete for good. Confirm first.
 - **Passwords (Hobby and Pro), only when the person asks.** `set_folder_password`
   (or `password` on `begin_object_upload`) protects a folder link, its files,
