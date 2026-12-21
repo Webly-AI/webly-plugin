@@ -33,7 +33,10 @@ and analytics.
 
 `{api}/llms.txt` is the full contract, where `{api}` is the `api` that
 `webly.mjs doctor` reports (`https://api.webly.ai` unless `WEBLY_API_URL` is
-set). Read it before building a framework (React) site, forms or domains, or
+set). It is over 200 KB: fetch `{api}/llms/index.txt`, which lists it by topic,
+then only the topics you need (`{api}/llms/framework-source.txt`, `forms.txt`,
+`domains.txt`, `server-code.txt`, `cms-items.txt`, `blog.txt`…). Read them
+before building a framework (React) site, forms or domains, or
 before changing a site that already uses the CMS or a managed blog, and before
 telling the person something is not supported. If this file and the live API disagree, trust the API.
 
