@@ -1059,8 +1059,8 @@ the links daily") or for @webly comments to be answered on their own:
   composioTriggerId, allowedTools }` with its id and the app's tools (e.g.
   `GMAIL_REPLY_TO_THREAD`). Deleting the automation keeps the trigger.
 - Before a `form` or `composio` automation, ask: its runs read text from
-  outside the workspace, which can try to steer the agent, and the agent can
-  still read files in its box (not real sign-ins). Tell your person that
+  outside the workspace, which can try to steer the agent, and the agent,
+  though in a fresh box, can still read and change the sites' drafts. Tell your person that
   (`409 confirm_required` lists the risks), ask whether to go ahead, and send
   `confirm: true` only after they say yes.
 - Answering form replies with an app ("look them up in Apollo and email
@@ -1095,9 +1095,28 @@ the links daily") or for @webly comments to be answered on their own:
   (`WEBLY_SITE_WRITE` for site changes), so it may do that from now on: only when
   your person asks for it. Reading its own site and its own reply isn't private:
   a form run that edits its site from the reply isn't held.
-- Runs make **drafts only**: tell your person to review and publish from the
+- **Web access:** a run can open only its own site, wikipedia.org, wikimedia.org, youtube.com,
+  youtu.be, ytimg.com, the official docs of common web tools (astro.build, react.dev,
+  nextjs.org, developer.mozilla.org, cloud.google.com and others; the full list is in
+  llms.txt), and the sites in `webHosts` (subdomains included), read-only. Only `form` and `composio` runs, and runs with `webHosts` or
+  `fullInternet`, may also send to their own site (POST to its API). Any other site is refused, so if the
+  task reads a website, tell your person and put it in `webHosts`
+  (`["boardgamegeek.com"]`). `fullInternet: true` opens every public site: only
+  when they ask. Adding either needs their yes (`409 confirm_required`, then
+  `confirm: true`). Web access closes once a run reads private data, other comments or a
+  database, so have the prompt open pages first. Runs on an API key have none.
+- **Live database:** runs may change their own site's live database
+  (`liveDatabase`), with no draft and no undo. Timers can by default; `form` and
+  `composio` automations once your person confirms, so say it with the risks, or
+  send `liveDatabase: false`; `comment` ones only if you send
+  `liveDatabase: true` and they confirm. Without live
+  access, a run that read a database and then changes the site's pages or files is held; with it,
+  records it copies there can be seen by anyone who opens the draft or the site, so say that too.
+- Runs otherwise make **drafts only**: tell your person to review and publish from the
   editor. `run_automation` runs one now; `list_agent_runs` and `get_agent_run`
-  show how runs went (`summary`, `error`); `cancel_agent_run` stops one.
+  show how runs went (`summary`, `error`, `notCompleted`: done, but the agent
+  couldn't do the task; `blockedHosts`: sites to offer adding to `webHosts`);
+  `connectionIssues` on an automation names apps to reconnect (those you may see); `cancel_agent_run` stops one.
 - `409 agent_not_connected`: a workspace admin connects Claude Code or Codex
   in the dashboard (Settings → Connections); you can't. `402 plan_required`: give
   your person `details.upgradeUrl`. With an API key, creating or running one
