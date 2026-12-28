@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.27';
+export const VERSION = '0.16.28';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -728,7 +728,7 @@ export async function pushSource(base, ticket, root, target, { websiteId, link, 
     // Staged: the site's source moves to this commit only if the deploy is accepted. An older API has no stageRef.
     const pushed = g(['push', '-q', access.remote, `${commit}:${access.stageRef ?? ref}`]);
     if (pushed.status !== 0) {
-      if (/non-fast-forward|fetch first/i.test(pushed.stderr)) throw new Error(`Not deployed: someone changed the site's source since this deploy started. Run \`webly pull\` (or git pull in a clone) to bring their changes in, rebuild, then deploy again with a new ticket.`);
+      if (/non-fast-forward|fetch first/i.test(pushed.stderr)) throw sourceMoved(ticketGiven);
       const largest = [...keep].sort((a, b) => b.size - a.size).slice(0, 5).map((f) => `${f.path.slice(SOURCE_PREFIX.length)} (${mib(f.size)})`).join(', ');
       throw new Error(`Not deployed: pushing the project source to the site's git repository failed (${pushed.stderr.trim().split('\n').slice(-2).join(' ')}). ` +
         `The source was ${summary}. Largest: ${largest}. A push may be at most 64 MiB. Media, binaries and files of 10 MB or more are stored separately in R2. ` +
@@ -895,7 +895,7 @@ async function pullAroundLink(dir, pull) {
 }
 
 /** Bring the site's newer commits into a clone: forward when it can, else a merge with the commits made here. */
-function pullInto(token, dir, remote, branch, site) {
+function pullInto(token, dir, remote, branch, site, ticketGiven) {
   const git = (...args) => run('git', args, dir);
   const merging = () => git('rev-parse', '-q', '--verify', 'MERGE_HEAD').ok;
   if (merging()) throw new Error('Not pulled: this clone is in the middle of a merge. Finish it (git commit) or drop it (git merge --abort), then pull again.');
@@ -913,6 +913,14 @@ function pullInto(token, dir, remote, branch, site) {
     const theirs = git('rev-parse', 'MERGE_HEAD').output;
     git('merge', '--abort');
     if (both.length) throw new Error(`Not pulled: you and the site both changed ${names(both)}. Your files are as they were. To combine them: git merge ${theirs.slice(0, 12)}, fix the marked lines, commit, then pull again.`);
+  }
+  // Exit code 1, not git's words (they are translated): both commits are here and share no history. Fetched again first:
+  // a pull that stopped before its own fetch (an unfinished cherry-pick) leaves an older one's FETCH_HEAD.
+  const quiet = (...args) => gitWithToken(token, ['-C', dir, ...args], { cwd: homedir() }).status;
+  if (quiet('fetch', '-q', remote, branch) === 0 && quiet('merge-base', 'HEAD', 'FETCH_HEAD') === 1) {
+    const beside = `${dir}-webly`, quoted = /^[\w./-]+$/.test(beside) ? beside : `'${beside.replaceAll("'", "'\\''")}'`;
+    throw new Error('Not pulled: this folder has its own git history (from GitHub, for example) and shares no commits with the site\'s source, so git can\'t merge the two. Nothing here changed. ' +
+      `Get the site's source in a folder of its own: \`webly pull ${site} ${quoted}${ticketGiven ? ' --ticket <ticket>' : branch === 'main' ? '' : ` --branch ${branch}`}\`. Then work and deploy from that folder, or copy its newer files into this one and deploy from here.`);
   }
   const blocked = r.stderr.split('\n').filter((l) => l.startsWith('\t')).map((l) => l.trim());
   if (blocked.length) throw new Error(`Not pulled: the site has newer versions of files changed here and not committed: ${names(blocked)}. Your files are as they were. Commit them here (git add, git commit), then pull again: it merges the two.`);
@@ -1527,6 +1535,10 @@ async function assertNotBehind(base, ticket, root, websiteId, branch) {
   if (undone.length) throw wouldUndo({ baseVersion: mine.version, headVersion, paths: undone }, true);
 }
 
+/** Another deploy or edit moved the site's source first. A helper that signed in gets its own tickets: don't send the person for one. */
+const sourceMoved = (ticketGiven) => new Error('Not deployed: another deploy or edit changed the site\'s source while yours was running. Nothing from this deploy was saved. If the other deploy is still running, let it finish. ' +
+  `Then run \`webly pull${ticketGiven ? ' --ticket <ticket>' : ''}\` in this folder to bring in what changed, rebuild, and run this deploy again${ticketGiven ? ' (get a new ticket with begin_deploy first)' : ''}.`);
+
 async function ticketDeploy(base, { command, argument, root, entryName, entry, ticket, force, allowSecrets, message, branch, yes, source = true, ticketGiven = true }) {
   if (command !== 'deploy') throw new Error(`--ticket works with deploy, not ${command}.`);
   const { websiteId, branch: ticketBranch } = ticketClaims(ticket);
@@ -1623,11 +1635,12 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
         'Take it out of those files, store it with set_secret (or `webly secret put NAME`) and read it only in server code as env.NAME. If it was ever deployed or shared before, rotate it. ' +
         'Only if the person confirms it is meant to be public, deploy again with --allow-secrets <path,path>.');
     }
-    if (d.reason === 'source_commit_stale') throw new Error('Not deployed: someone pushed to the site\'s source while this deploy ran. Run `webly pull` to bring their changes in, rebuild, then deploy again with a new ticket.');
+    if (d.reason === 'source_commit_stale') throw sourceMoved(ticketGiven);
     if (d.reason === 'ticket_branch_mismatch') throw new Error(`Not deployed: the ticket was issued for another branch than ${onBranch ? `"${onBranch}"` : 'main'}. Call begin_deploy with the same branch you pass to --branch (none for main) and deploy again.`);
     if (d.reason === 'branch_not_found') throw new Error(`Not deployed: the site has no open branch named "${onBranch}". list_branches shows them; create_branch makes one (then a new ticket from begin_deploy).`);
     if (response.status === 401) throw new Error('Not deployed: the ticket is invalid or expired (they last 5 minutes, and only until the site changes). Get a new one with begin_deploy, or run this signed in (`webly login`) without --ticket.');
-    if (response.status === 409 && d.expectedHeadVersion !== undefined) throw new Error('Not deployed: the site changed after this ticket was issued. Get a new ticket with begin_deploy and deploy again.');
+    if (response.status === 409 && d.expectedHeadVersion !== undefined) throw new Error(ticketGiven ? 'Not deployed: the site changed after this ticket was issued. Get a new ticket with begin_deploy and deploy again.'
+      : 'Not deployed: the site changed while this deploy ran, so nothing from it was saved. Run this deploy again.');
     throw new Error(`Not deployed: ${result.message || `request failed (${response.status})`}${d.reason ? ` [${d.reason}]` : ''}`);
   }
   // The base is the last build pulled, so source edits pulled after it look foreign to the server.
@@ -2007,7 +2020,7 @@ async function main() {
     if (inClone && run('git', ['ls-files', '--others', '--', SOURCE_MEDIA_FILE], dir).output && isDeepStrictEqual(await readJson(join(dir, SOURCE_MEDIA_FILE)), {})) await unlink(join(dir, SOURCE_MEDIA_FILE));
     const previous = inClone && !noMediaFlag && !forceFlag ? await previousMedia(dir) : new Map();
     const r = inClone
-      ? await pullAroundLink(dir, () => pullInto(token, dir, remote, branch, site))
+      ? await pullAroundLink(dir, () => pullInto(token, dir, remote, branch, site, !!byTicket))
       : here.some((name) => !NOT_A_PROJECT.has(name))
         ? (() => { throw new Error(`Not pulled: ${dir} isn't empty and isn't a clone of the site. Pull into a new folder: webly pull ${site} <folder>`); })()
         : here.length ? cloneInto(token, dir, remote, branch, here) : gitWithToken(token, ['clone', '-q', '--branch', branch, remote, dir]);
