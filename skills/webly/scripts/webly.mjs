@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.28';
+export const VERSION = '0.16.29';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -666,18 +666,18 @@ export async function pushSource(base, ticket, root, target, { websiteId, link, 
   for (const rel of Object.keys(prior ?? {})) {
     if (!included.has(SOURCE_PREFIX + rel) && !media[rel]) throw new Error(`Ignored asset ${rel} no longer matches the build. Check its entry in ${SOURCE_MEDIA_FILE}.`);
   }
-  const sent = uploads.length ? await uploadLarge(base, ticket, uploads) : null;
+  const sent = uploads.length ? await timed('photos and media', () => uploadLarge(base, ticket, uploads)) : null;
   if (sent) {
     ticket = sent.ticket;
     onTicket(ticket);
   }
   const finalizeMedia = async (commit) => {
     if (!sent) return;
-    const stored = await fetch(base + '/public/v1/deploys/source-media', {
+    const stored = await timed('photos and media', () => fetch(base + '/public/v1/deploys/source-media', {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(300_000),
       headers: { ...UA, Authorization: 'Bearer ' + ticket, 'Content-Type': 'application/json' },
       body: JSON.stringify({ files: sent.uploaded, commit }),
-    });
+    }));
     if (!stored.ok) throw new Error('Not deployed: private asset upload could not be finalized (' + stored.status + ').');
   };
   const res = await fetch(`${base}/public/v1/deploys/source`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { ...UA, Authorization: `Bearer ${ticket}` } });
@@ -1492,6 +1492,19 @@ async function waiting(what, promise) {
   try { return await promise; } finally { clearInterval(timer); }
 }
 
+// ponytail: one deploy per process, so its times are kept here.
+const took = {};
+/** Run one phase of a deploy and add up its time. */
+async function timed(phase, work) {
+  const start = Date.now();
+  try { return await work(); } finally { took[phase] = (took[phase] ?? 0) + Date.now() - start; }
+}
+function printTimes() {
+  const photos = took['photos and media'] ?? 0; // saved in the middle of the source push: counted once
+  const phases = { build: took.build, source: took.source && took.source - photos, 'photos and media': photos, sending: took.sending };
+  console.error(`Webly: time: ${Object.entries(phases).filter(([, ms]) => ms).map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)} s`).join(', ')}.`);
+}
+
 const wouldUndo = ({ baseVersion, headVersion, paths = [] }, hasSource, pull = '') => new Error(
   `Not deployed: this would undo changes made to the site since this folder last deployed or pulled it (${baseVersion ? `version ${baseVersion}, ` : ''}now ${headVersion}). Nothing was saved: not these files, nor the project source. Files that differ on the site: ${paths.slice(0, 20).join(', ')}. ` +
   (hasSource ? 'Run `webly pull` in this folder (add --ticket with a new begin_deploy ticket if this machine isn\'t signed in) to bring those changes into the project, rebuild, then deploy again. ' : 'Read the site\'s current files with read_source_files, merge those changes into the folder, then deploy again. ') +
@@ -1554,7 +1567,8 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
     await assertMediaHere(root, ticketGiven, onLine === 'main' ? undefined : onLine);
     if (!force) await assertNotBehind(base, ticket, root, websiteId, onLine);
   }
-  const target = isDir ? await buildIfProject(argument, run, { yes }) : argument;
+  const target = isDir ? await timed('build', () => buildIfProject(argument, run, { yes })) : argument;
+  if (target === argument) delete took.build; // nothing to build
   // The base is only meaningful for deploys from this same project folder, or from a mirror clone's own history.
   // Each branch is its own line, so its last deploy is kept apart from main's.
   const onBranch = branch && branch !== 'main' ? branch : undefined;
@@ -1601,19 +1615,19 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
   // This line's own record, else the newest of another line's here: a new branch starts from it.
   const deployed = isDir && !force ? await deployedCommit(base, websiteId, onBranch ?? 'main', root) : undefined;
   const link = await linkText(root, entryName, websiteId);
-  const sourceCommit = source && isDir ? await pushSource(base, ticket, root, target, { websiteId, link, message, branch: onBranch, ticketGiven, deployed: deployed ?? undefined, onBase: (commit) => { startedAt = commit; }, onTicket: (renewed) => { deployTicket = renewed; } }) : null;
+  const sourceCommit = source && isDir ? await timed('source', () => pushSource(base, ticket, root, target, { websiteId, link, message, branch: onBranch, ticketGiven, deployed: deployed ?? undefined, onBase: (commit) => { startedAt = commit; }, onTicket: (renewed) => { deployTicket = renewed; } })) : null;
   const { form, count, large } = await ticketForm(target, { baseVersion, force: force || undefined, allowSecrets: allowSecrets || undefined, message: message || undefined, branch: onBranch, sourceCommit: sourceCommit ?? undefined, sourceBase: (sourceCommit && !force && startedAt) || undefined }, root);
   const uploaded = [...media];
   if (large.length) {
-    const sent = await uploadLarge(base, deployTicket, large);
+    const sent = await timed('sending', () => uploadLarge(base, deployTicket, large));
     deployTicket = sent.ticket;
     uploaded.push(...sent.uploaded);
   }
   if (uploaded.length) form.append('uploaded', JSON.stringify(uploaded));
-  const response = await waiting(`sending and checking ${count} files`, fetch(`${base}/public/v1/deploys`, {
+  const response = await timed('sending', () => waiting(`sending and checking ${count} files`, fetch(`${base}/public/v1/deploys`, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(120_000),
     headers: { ...UA, Authorization: `Bearer ${deployTicket}` }, body: form,
-  }));
+  }))).finally(printTimes);
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const d = result.details ?? {};
