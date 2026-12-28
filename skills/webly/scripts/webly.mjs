@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.29';
+export const VERSION = '0.16.30';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -1457,25 +1457,33 @@ export async function linkFromAbove(root, target, entry, cwd = process.cwd()) {
   return !BUILD_OUTPUTS.includes(folder.replace(/\/client$/, '')) && !await stat(join(root, '.git')).catch(() => null);
 }
 
+/** The text of every file under dir whose name matches. */
+async function* codeIn(dir, name) {
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (entry.isDirectory()) { if (!SOURCE_SKIP_DIRS.has(entry.name)) yield* codeIn(join(dir, entry.name), name); }
+    else if (name.test(entry.name)) yield await readFile(join(dir, entry.name), 'utf8').catch(() => '');
+  }
+}
+
+/** Whether a build has env.ANALYTICS where it can't work: in the browser's files, or in no server code at all (the page was built ahead of time). */
+async function analyticsMisplaced(target) {
+  for await (const text of codeIn(join(target, 'client'), /\.(m?js|html)$/)) if (text.includes('ANALYTICS.summary')) return true;
+  for await (const text of codeIn(join(target, 'server'), /\.m?js$/)) if (text.includes('ANALYTICS')) return false;
+  return true;
+}
+
 /**
  * The env names a project's own server code reads (`env.NAME`, `env["NAME"]`, `Astro.locals.runtime.env.NAME`) in
- * src/, minus process.env / import.meta.env (build-time) and the bindings Webly provides. For a pre-deploy warning only.
+ * src/, minus process.env / import.meta.env (build-time) and the bindings Webly provides (ANALYTICS stays: it has its own check). For a pre-deploy warning only.
  */
 export async function serverEnvReads(root) {
   const names = new Set();
-  const walk = async (dir) => {
-    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
-      const abs = join(dir, entry.name);
-      if (entry.isDirectory()) { if (!SOURCE_SKIP_DIRS.has(entry.name)) await walk(abs); continue; }
-      if (!/\.(m?[jt]sx?|astro)$/.test(entry.name)) continue;
-      const text = await readFile(abs, 'utf8').catch(() => '');
-      for (const m of text.matchAll(/\benv(?:\.([A-Z_][A-Z0-9_]*)\b|\[\s*['"]([A-Z_][A-Z0-9_]*)['"]\s*\])/g)) {
-        if (/(process|import\.meta)\.$/.test(text.slice(Math.max(0, m.index - 12), m.index))) continue;
-        names.add(m[1] ?? m[2]);
-      }
+  for await (const text of codeIn(join(root, 'src'), /\.(m?[jt]sx?|astro)$/)) {
+    for (const m of text.matchAll(/\benv(?:\.([A-Z_][A-Z0-9_]*)\b|\[\s*['"]([A-Z_][A-Z0-9_]*)['"]\s*\])/g)) {
+      if (/(process|import\.meta)\.$/.test(text.slice(Math.max(0, m.index - 12), m.index))) continue;
+      names.add(m[1] ?? m[2]);
     }
-  };
-  await walk(join(root, 'src'));
+  }
   for (const provided of ['DB', 'ASSETS', 'SESSION', 'IMAGES']) names.delete(provided);
   return [...names].sort();
 }
@@ -1601,9 +1609,13 @@ async function ticketDeploy(base, { command, argument, root, entryName, entry, t
   if (mirrored && (known ?? 0) < headVersion) console.error(`Webly: this clone is at version ${known}, the site at ${headVersion}.${pull}`);
   // media.json sits at the clone's root even when the build output (dist/) is what gets deployed.
   const media = isDir ? await mirrorMedia(argument, target) : [];
+  const reads = isDir ? await serverEnvReads(root) : [];
+  if (reads.includes('ANALYTICS')) {
+    reads.splice(reads.indexOf('ANALYTICS'), 1);
+    if (await analyticsMisplaced(target)) console.error('Webly: env.ANALYTICS only works in server code, and here it is in a page built ahead of time or in the browser\'s code. Move the call to a server page (`export const prerender = false`) or an API route, rebuild, and deploy again.');
+  }
   if (isDir && await astroServerBuild(target) && (await readJson(LOGIN_FILE))?.api === base) {
     // A name the code reads but nobody set is undefined at runtime; say so before the draft is tested.
-    const reads = await serverEnvReads(root);
     const set = reads.length ? await rest(base, 'GET', `/websites/${websiteId}/secrets`).catch(() => null) : null;
     if (set?.ok) {
       const preview = new Set((set.body?.data ?? []).filter((x) => [x.scopes].flat().some((sc) => sc === 'preview' || sc === 'both')).map((x) => x.name));

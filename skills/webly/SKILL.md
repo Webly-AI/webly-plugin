@@ -880,6 +880,29 @@ tell your person server code is invite-only, and build it static instead.
   it in server code and `fetch` that from the page; tell your person to rotate it if
   it was deployed before. Publishable keys (`pk_`, `AIza`, Supabase anon) are fine.
   `allowSecrets` / `--allow-secrets` only when your person confirms it's public.
+- **The site's own visitor numbers** (a "visitors this month" line, a stats page):
+  `env.ANALYTICS.summary({ days: 30, timezone: "America/Denver" })`, with nothing
+  to set up. Never store an API key or build a counter for this.
+  Only in a workspace invited to server code (`404 invite_only` otherwise): then
+  don't build it, and tell your person to ask Webly (hello@webly.ai) for an invite.
+  ```js
+  import { env } from "cloudflare:workers";
+  export const prerender = false; // needed: it only works in server code
+  let stats = null;
+  try { stats = await env.ANALYTICS.summary({ days: 30 }); } catch {} // show the page without numbers
+  ```
+  It takes `days` (1 to 366, today included) or `from`/`to` (`YYYY-MM-DD`), and
+  `timezone` (default UTC), and gives `totals` and `previous` (`visitors`,
+  `pageViews`, `visits`, `bounceRate`; `previous` can be null), `perDay`
+  (`date`, `visitors`, `pageViews`), `topPages` (`path`, `visitors`, `pageViews`),
+  `topSources` (`source`, `visitors`) and `topCountries` (`country`, `visitors`).
+  Totals only, for this site only. On the draft and branches the
+  numbers are made up and `stats.sample` is true: show "Sample numbers" then, and
+  tell your person the real ones appear once it's published. Up to 5 minutes old;
+  60 different summaries a minute per site, then it throws. For numbers that change in the
+  browser, fetch your own API route that calls it. Anyone who can open the page
+  sees them: ask your person which numbers may be public. `astro dev` has no
+  `env.ANALYTICS`: check it on the draft.
 - **Database:** every server-code site can have its own SQLite database (D1),
   and that's the default. Put SQL migrations in the project's `migrations/`
   folder (`0001_init.sql`, `0002_….sql`, wrangler's layout) and the code reads it
