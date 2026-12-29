@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 /** Skill release. scripts/sync-plugin.sh stamps this into the plugin manifests; bump it to ship. */
-export const VERSION = '0.16.30';
+export const VERSION = '0.16.31';
 // Lets the API tell helper traffic from other REST clients in its product analytics.
 const UA = {
   'User-Agent': `webly-helper/${VERSION}`,
@@ -1484,7 +1484,7 @@ export async function serverEnvReads(root) {
       names.add(m[1] ?? m[2]);
     }
   }
-  for (const provided of ['DB', 'ASSETS', 'SESSION', 'IMAGES']) names.delete(provided);
+  for (const provided of ['DB', 'FILES', 'ASSETS', 'SESSION', 'IMAGES']) names.delete(provided);
   return [...names].sort();
 }
 

@@ -903,6 +903,52 @@ tell your person server code is invite-only, and build it static instead.
   browser, fetch your own API route that calls it. Anyone who can open the page
   sees them: ask your person which numbers may be public. `astro dev` has no
   `env.ANALYTICS`: check it on the draft.
+- **Files people upload** (receipts, photos, videos): `env.FILES`, with nothing to
+  set up, in server code only (same invite). Never put a file's bytes in the
+  database: store the `id` it gives you.
+  ```js
+  // Three routes. canUpload, canOpen and canDelete are your own checks of who is asking.
+  async function upload(request, file) { // a File from formData(), up to 25 MB
+    if (!(await canUpload(request))) return new Response("Not allowed", { status: 403 });
+    const saved = await env.FILES.put(file.name, file); // { id, name, type, size, public }
+    return Response.json({ id: saved.id }); // store the id with who may open it
+  }
+  async function open(request, id) {
+    if (!(await canOpen(request, id))) return new Response("Not found", { status: 404 });
+    return (await env.FILES.get(id, request)) ?? new Response("Not found", { status: 404 }); // null: no such file
+  }
+  async function remove(request, id) { // seeing a file doesn't mean being allowed to delete it
+    if (!(await canDelete(request, id))) return new Response("Not found", { status: 404 });
+    return Response.json(await env.FILES.delete(id)); // { deleted }, false when there was none
+  }
+  ```
+  **Files are private.** Visitors get one only through your code, so check who is asking
+  before every `get`, `put` and `delete`: an API route that returns
+  `env.FILES.get(id, request)` to anyone makes them all public. Pass `request`
+  so videos can seek. `put(name, file, { public: true })` is for files anyone may
+  see, like product photos: it also gives a `url` to use in `<img>`. Ask your
+  person when you aren't sure.
+  Bigger files (up to the plan's limit for a shared file) go from the browser in chunks:
+  ```js
+  // 1. a route: check who is asking, then start. Private unless you add public: true
+  const upload = await env.FILES.startUpload({ name, type, size }); // { id, token, ... }
+  // save upload.id with who started it, then: return Response.json(upload)
+  // 2. the page, with <script is:inline src="/_webly/upload.js"></script>
+  await weblyUpload(file, upload, { onProgress: (part) => {} }); // part goes from 0 to 1
+  // 3. a route, sent upload.id: check it's one this person started
+  const saved = await env.FILES.finishUpload(id); // the same answer as put
+  ```
+  The id in step 3 comes from the browser. Accept only one you saved in step 1 for
+  that person, or they could claim someone else's file.
+  The draft and each branch have their own files, and publishing doesn't move them
+  to live. Their database starts as a copy of live, so its ids of live files give
+  `null` there: show "Not found", not an error (`delete` answers
+  `{ deleted: false }`; public files do open there). Errors usually have a
+  `reason` (`storage_full`, `file_too_large`), and a message you may show. Files count toward the workspace's storage. `astro dev` has no
+  `env.FILES`: check it on the draft. To see what a site saved:
+  `list_server_files` (`target: "live"`), and `get_server_file` for a link that opens one for 5
+  minutes (anyone with the link can, so give it only to your person). Ask before
+  `delete_server_file`: there's no undo. People use the site's Assets tab.
 - **Database:** every server-code site can have its own SQLite database (D1),
   and that's the default. Put SQL migrations in the project's `migrations/`
   folder (`0001_init.sql`, `0002_….sql`, wrangler's layout) and the code reads it
@@ -975,7 +1021,8 @@ tell your person server code is invite-only, and build it static instead.
 
 Hobby and Pro, in both workspaces (`402 plan_required` otherwise: give the
 person `details.upgradeUrl`). `duplicate_website` copies a site 1:1: every
-version, media, CMS, form submissions and settings, passwords; it is published
+version, media, CMS, form submissions and settings, passwords (not what its
+server code saved: its database and `env.FILES` files); it is published
 if the original is (`publish.status: "building"` means a bigger site is still
 building and goes live by itself: tell your person it is still working), gets its own addresses, and custom domains stay with the
 original. `move_website` moves a site into another workspace your person
@@ -1050,8 +1097,8 @@ and create it again.
 
 ### Scheduled and recurring work (cloud agents)
 
-Reading a comment thread, a form reply, an app event or data from an app makes
-the run untrusted. A refused send includes `details.untrusted: true`. Send messages only to workspace members, except that a form
+Reading a comment thread, a form reply, an app event, data from an app or the
+list of files a site saved (visitors name them) makes the run untrusted. A refused send includes `details.untrusted: true`. Send messages only to workspace members, except that a form
 run may reply to its own sender. After reading private data, even replying to
 that sender or writing site content can put the automation on hold for review.
 
@@ -1094,13 +1141,13 @@ the links daily") or for @webly comments to be answered on their own:
   new automation without `allowedTools` can use no app (`403 tool_not_allowed`).
   When your person wants a whole app rather than picked tools, send
   `"app:<toolkit>"` (e.g. `"app:gmail"`) in `allowedTools`: every tool of it.
-  A run that reads outside text (comments, form replies, app events or app data) sends email only to workspace members;
+  A run that reads outside text (comments, form replies, app events, app data or files a site saved) sends email only to workspace members;
   a form run may also answer the reply's own email address. For anyone else it
   writes a Gmail **draft** your person sends (`403 run_not_allowed` otherwise), so
   put the draft tool (`GMAIL_CREATE_EMAIL_DRAFT`) in `allowedTools` too when it may
   need one. `get_agent_run` lists the tools a run called (`toolCalls`, the first 50).
   **Held:** if such a run reads private data (an app, analytics, other replies,
-  comments, people, another site) and then emails the form's sender or changes
+  files a site saved, comments, people, another site) and then emails the form's sender or changes
   its site (a draft, file or CMS item: anyone with the draft address sees it), or
   posts somewhere public (a GitHub issue or gist, a social post), the call is
   held. So is any app tool Webly hasn't checked, whatever the run read: checked are lookups, `GMAIL_SEND_EMAIL`,
