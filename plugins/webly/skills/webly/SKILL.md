@@ -928,6 +928,9 @@ tell your person server code is invite-only, and build it static instead.
   so videos can seek. `put(name, file, { public: true })` is for files anyone may
   see, like product photos: it also gives a `url` to use in `<img>`. Ask your
   person when you aren't sure.
+  Add `folder: "Receipts"` (to `put` or `startUpload`) to keep the site's Assets tab
+  tidy: use a few fixed names, never one a visitor typed. `update_server_file` moves
+  a saved file to another folder.
   Bigger files (up to the plan's limit for a shared file) go from the browser in chunks:
   ```js
   // 1. a route: check who is asking, then start. Private unless you add public: true
