@@ -1124,6 +1124,21 @@ the links daily") or for @webly comments to be answered on their own:
   to a form on `websiteId`: `formName`, or any form if left out). Leave
   `modelOrder` out (the workspace's order) unless your person asks for one. Write the
   prompt for a fresh agent that knows nothing of your chat.
+- **Steps:** when the task has several parts or an "if", also send `flow`: your
+  person sees each step as a card and watches a run go through them. Leave it out
+  for a simple task. `{ steps: [{ id, kind, do, app?, tools? }], lines: [{ from,
+  to, when? }] }`, with one `trigger`, then an `agent` step that stands for
+  `prompt` (still required), then `app`, `site`, `web` or more `agent` steps.
+  `when` is a condition in plain words ("the game is already on the shelf"). One
+  agent follows the lines in order. Steps give no access: list an app step's
+  tools in `allowedTools` too, and a step no line leads to isn't done. Before
+  changing steps, read them with `get_automation` and keep the ids: your person
+  may have edited them.
+- **Trying a form automation:** `run_automation { automationId, sample: { data:
+  { email, ... } } }` runs it on a made-up reply that isn't saved with the
+  form's. The run is real: it edits the draft and may email the address in the
+  sample, so use your person's own and ask first. `error.code: "held_test"` means
+  a real reply would hold the automation; only the test stopped.
 - Acting on an app event ("when an email gets the Invoices label, reply
   with…"): agree with your person on what to watch, then
   `list_integration_trigger_types { toolkit }`, `create_integration_trigger
@@ -1162,10 +1177,14 @@ the links daily") or for @webly comments to be answered on their own:
   automation is **held** (`held` on `get_automation`): it starts nothing until a
   person allows it. Its creator and the admins get a notification and an email.
   Show your person `held.message`, and only after they say yes call
-  `resume_automation { confirm: true, runId: held.runId }` (people only: a run,
+  `resume_automation { automationId, confirm: true, runId: held.runId, rerun: true }` (people only: a run,
   an API key or the editor agent can't; `409 hold_changed` means another run
-  held it since: show them that one). `trust: true` also adds that tool to `trustedTools`
-  (`WEBLY_SITE_WRITE` for site changes), so it may do that from now on: only when
+  held it since: show them that one). `rerun` does the stopped task again from the
+  start, with what was held allowed for that one run: an app call goes out once, exactly as
+  they saw it; a site change allows changes to that one site for the whole run. Without it the
+  task stays undone. First show them all of it (`awaiting.args` on `get_agent_run`). `trust: true` also adds that tool to `trustedTools`
+  (`WEBLY_SITE_WRITE` for site changes), so it may do that from now on. They can
+  choose that ahead too (`trustedTools` with `confirm: true`). Both only when
   your person asks for it. Reading its own site and its own reply isn't private:
   a form run that edits its site from the reply isn't held.
 - **Web access:** a run can open only its own site, wikipedia.org, wikimedia.org, youtube.com,
@@ -1188,7 +1207,8 @@ the links daily") or for @webly comments to be answered on their own:
 - Runs otherwise make **drafts only**: tell your person to review and publish from the
   editor. `run_automation` runs one now; `list_agent_runs` and `get_agent_run`
   show how runs went (`summary`, `error`, `notCompleted`: done, but the agent
-  couldn't do the task; `blockedHosts`: sites to offer adding to `webHosts`);
+  couldn't do the task; `blockedHosts`: sites to offer adding to `webHosts`;
+  `progress`, only on `get_agent_run`: what it's doing now, and each step it reported);
   `connectionIssues` on an automation names apps to reconnect (those you may see); `cancel_agent_run` stops one.
 - `409 agent_not_connected`: a workspace admin connects Claude Code or Codex
   in the dashboard (Settings → Connections); you can't. `402 plan_required`: give
